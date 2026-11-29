@@ -15,6 +15,7 @@ import {
   deleteDocFromFirestore,
 } from './server/firestore.js';
 import { startArticleSeoCache } from './server/seoCache.js';
+import { whatsappRouter, initWhatsApp } from './server/whatsapp/routes.js';
 import { getBlogSnapshot } from './server/blogSnapshot.js';
 import { BLOG_BUNDLE } from './server/blogBundle.js';
 import { 
@@ -148,7 +149,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 // and file URLs (with an extension, e.g. /sitemap.xml) are left untouched.
 app.use((req: Request, res: Response, next: NextFunction) => {
   const p = req.path;
-  if (req.method === 'GET' && p.length > 1 && p.endsWith('/') && !p.startsWith('/api') && !/\.[a-zA-Z0-9]+$/.test(p)) {
+  if (req.method === 'GET' && p.length > 1 && p.endsWith('/') && !p.startsWith('/api') && !p.startsWith('/whatsapp') && !/\.[a-zA-Z0-9]+$/.test(p)) {
     const qi = req.url.indexOf('?');
     const qs = qi >= 0 ? req.url.slice(qi) : '';
     return res.redirect(301, p.replace(/\/+$/, '') + qs);
@@ -196,6 +197,10 @@ app.use(compression());
 
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+// Private WhatsApp panel (own password lock, see server/whatsapp/routes.ts).
+// Mounted before the SPA fallback so /whatsapp/* never hits the site shell.
+app.use('/whatsapp', whatsappRouter);
 
 // -------------------------------------------------------------
 // Admin login brute-force protection (in-memory rate limiter)
@@ -2746,8 +2751,9 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Noor-e-Quran Institute Server running on http://0.0.0.0:${PORT}`);
+    initWhatsApp(httpServer);
 
     // Article SEO synced cache (BUG-1/BUG-5): warm from disk, refresh from
     // Firestore in the background, then re-refresh on the configured interval.

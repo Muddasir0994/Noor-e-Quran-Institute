@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhatsApp Panel - Login</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="login-body">
+  <form class="login-card" method="post" action="login">
+    <div class="login-logo">WA</div>
+    <h1>WhatsApp Panel</h1>
+    <p class="muted">Private panel. Enter your password to continue.</p>
+    <p class="error" id="err" hidden>Wrong password. Try again.</p>
+    <input type="password" name="password" placeholder="Password" autocomplete="current-password" required autofocus>
+    <button type="submit">Unlock</button>
+  </form>
+<script>
+  if (new URLSearchParams(location.search).get('e')) document.getElementById('err').hidden = false;
+</script>
+</body>
+</html>

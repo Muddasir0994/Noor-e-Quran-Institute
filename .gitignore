@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# WhatsApp panel runtime data (session + backups) - never commit
+data/whatsapp/

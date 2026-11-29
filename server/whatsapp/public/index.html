@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhatsApp Panel</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <header class="side-head">
+      <div>
+        <div class="title">WhatsApp Panel</div>
+        <div id="status" class="status">Starting…</div>
+      </div>
+      <div class="head-actions">
+        <button id="btn-backups" title="Backups">Backups</button>
+        <a class="btnlike" href="logout-panel">Lock</a>
+      </div>
+    </header>
+    <div id="qrbox" hidden>
+      <p>Scan with your WhatsApp: <b>Linked devices &gt; Link a device</b></p>
+      <img id="qrimg" alt="QR code">
+    </div>
+    <input id="search" type="search" placeholder="Search chats">
+    <div id="chatlist"></div>
+    <footer class="side-foot">
+      <button id="btn-wa-logout" class="danger" hidden>Disconnect WhatsApp</button>
+    </footer>
+  </aside>
+
+  <main id="main">
+    <div id="empty" class="empty">Select a chat from the left.</div>
+    <div id="chatview" hidden>
+      <header class="chat-head"><span id="chatname"></span></header>
+      <div id="messages"></div>
+      <form id="composer">
+        <input id="msginput" type="text" placeholder="Type a message" autocomplete="off">
+        <button type="submit">Send</button>
+      </form>
+    </div>
+  </main>
+</div>
+
+<div id="backupmodal" hidden>
+  <div class="modal-card">
+    <h2>Backups</h2>
+    <p class="muted">Automatic backups: every 6 hours and after each new pairing. The last 10 are kept. Download one to keep a copy outside the server.</p>
+    <div id="backuplist"></div>
+    <div class="modal-actions">
+      <button id="btn-new-backup">Create backup now</button>
+      <button id="btn-close-backups">Close</button>
+    </div>
+  </div>
+</div>
+
+<script src="socket.io/socket.io.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
