@@ -44,6 +44,8 @@ export function getQr(): string | null { return currentQr; }
 // ---------- persistent chat/message store ----------
 let chats = new Map<string, ChatItem>();
 let messages = new Map<string, MsgItem[]>();
+let contacts = new Map<string, { name?: string; notify?: string }>();
+let lidToPn = new Map<string, string>();
 
 async function loadStore(): Promise<void> {
   try {
@@ -52,6 +54,8 @@ async function loadStore(): Promise<void> {
     const parsed = JSON.parse(raw);
     chats = new Map((parsed.chats || []).map((c: ChatItem) => [c.id, c]));
     messages = new Map(Object.entries(parsed.messages || {}));
+    contacts = new Map(Object.entries(parsed.contacts || {}));
+    lidToPn = new Map(Object.entries(parsed.lidToPn || {}));
   } catch { /* first run */ }
 }
 let saveTimer: NodeJS.Timeout | null = null;
@@ -59,14 +63,43 @@ function saveStore(): void {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    const content = JSON.stringify({ chats: [...chats.values()], messages: Object.fromEntries(messages) });
+    const content = JSON.stringify({
+      chats: [...chats.values()],
+      messages: Object.fromEntries(messages),
+      contacts: Object.fromEntries(contacts),
+      lidToPn: Object.fromEntries(lidToPn),
+    });
     getStateProvider().writeStore(content).catch((e: any) => console.error('[whatsapp] store save failed:', e.message));
   }, 800);
   saveTimer.unref();
 }
 
+function upsertContact(c: any): void {
+  if (!c || !c.id) return;
+  const pn = c.phoneNumber ? String(c.phoneNumber) : null;
+  if (String(c.id).endsWith('@lid') && pn) lidToPn.set(String(c.id), pn.includes('@') ? pn : `${pn}@s.whatsapp.net`);
+  if (c.lid && pn) lidToPn.set(String(c.lid), pn.includes('@') ? pn : `${pn}@s.whatsapp.net`);
+  const key = pn ? (pn.includes('@') ? pn : `${pn}@s.whatsapp.net`) : String(c.id);
+  const prev = contacts.get(key) || {};
+  const next = { name: c.name || c.verifiedName || prev.name, notify: c.notify || prev.notify };
+  if (next.name || next.notify) contacts.set(key, next);
+}
+
+function resolveName(c: ChatItem): string {
+  const numPart = String(c.id).split('@')[0];
+  const contact = contacts.get(c.id) || (lidToPn.get(c.id) ? contacts.get(lidToPn.get(c.id)!) : undefined);
+  if (contact?.name) return contact.name;
+  if (c.name && c.name !== numPart) return c.name;
+  if (contact?.notify) return contact.notify;
+  return numPart;
+}
+
 function textOf(msg: any): string {
-  const m = msg.message || {};
+  let m = msg.message || {};
+  for (const wrap of ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'editedMessage', 'documentWithCaptionMessage']) {
+    if (m[wrap]?.message) m = m[wrap].message;
+  }
+  if (m.protocolMessage || m.reactionMessage || m.pollCreationMessage || m.pollUpdateMessage) return '';
   if (m.conversation) return m.conversation;
   if (m.extendedTextMessage?.text) return m.extendedTextMessage.text;
   if (m.imageMessage) return m.imageMessage.caption ? `[Photo] ${m.imageMessage.caption}` : '[Photo]';
@@ -76,8 +109,8 @@ function textOf(msg: any): string {
   if (m.stickerMessage) return '[Sticker]';
   if (m.contactMessage) return `[Contact] ${m.contactMessage.displayName || ''}`.trim();
   if (m.locationMessage) return '[Location]';
-  if (m.reactionMessage) return m.reactionMessage.text || '[Reaction]';
-  return '[Message]';
+  if (m.liveLocationMessage) return '[Location]';
+  return '';
 }
 
 function upsertChat(c: any): void {
@@ -93,14 +126,21 @@ function upsertChat(c: any): void {
 }
 
 function recordMessage(msg: any, notify: boolean): void {
-  const jid = msg.key?.remoteJid;
+  let jid: string | undefined = msg.key?.remoteJid;
   if (!jid || jid === 'status@broadcast' || !msg.message) return;
+  const alt = msg.key?.remoteJidAlt;
+  if (jid.endsWith('@lid') && alt && String(alt).endsWith('@s.whatsapp.net')) {
+    lidToPn.set(jid, String(alt));
+    jid = String(alt);
+  }
+  const text = textOf(msg);
+  if (!text) return;
   const item: MsgItem = {
     id: msg.key.id,
     fromMe: !!msg.key.fromMe,
-    text: textOf(msg),
+    text,
     ts: msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now(),
-    sender: msg.key.participant || (msg.key.fromMe ? 'me' : jid),
+    sender: msg.key.participantAlt || msg.key.participant || (msg.key.fromMe ? 'me' : jid),
   };
   const arr = messages.get(jid) || [];
   if (!arr.some(x => x.id === item.id)) {
@@ -124,7 +164,28 @@ function recordMessage(msg: any, notify: boolean): void {
 }
 
 export function listChats(): ChatItem[] {
-  return [...chats.values()].sort((a, b) => (b.lastTime || 0) - (a.lastTime || 0)).slice(0, 300);
+  return [...chats.values()]
+    .sort((a, b) => (b.lastTime || 0) - (a.lastTime || 0))
+    .slice(0, 300)
+    .map(c => ({ ...c, name: resolveName(c) }));
+}
+
+let groupFetchBusy = false;
+async function ensureGroupNames(): Promise<void> {
+  if (!sock || groupFetchBusy) return;
+  const missing = [...chats.values()].filter(c => c.id.endsWith('@g.us') && (!c.name || c.name === c.id.split('@')[0])).slice(0, 12);
+  if (!missing.length) return;
+  groupFetchBusy = true;
+  try {
+    for (const c of missing) {
+      try {
+        const meta = await sock.groupMetadata(c.id);
+        if (meta?.subject) { const chat = chats.get(c.id); if (chat) { chat.name = meta.subject; chats.set(c.id, chat); } }
+      } catch { /* group may be gone */ }
+    }
+    saveStore();
+    emit('chats', listChats());
+  } finally { groupFetchBusy = false; }
 }
 export function getMessages(jid: string): MsgItem[] {
   const chat = chats.get(jid);
@@ -245,7 +306,7 @@ async function connect(): Promise<void> {
     auth: authState,
     logger: pino({ level: 'silent' }),
     browser: ['WhatsApp Panel', 'Chrome', '1.0.0'],
-    syncFullHistory: false,
+    syncFullHistory: true,
     markOnlineOnConnect: false,
     connectTimeoutMs: 60000,
   });
@@ -258,6 +319,7 @@ async function connect(): Promise<void> {
       currentQr = null;
       setState({ status: 'connected', me: sock.user ? String(sock.user.id).split(':')[0] : null, lastError: null });
       makeBackup('connected').catch(() => { /* ignore */ });
+      ensureGroupNames().catch(() => { /* ignore */ });
     }
     if (connection === 'connecting') setState({ status: 'connecting' });
     if (connection === 'close') {
@@ -271,15 +333,26 @@ async function connect(): Promise<void> {
       if (!loggedOut) setTimeout(() => { connect().catch(e => console.error('[whatsapp] reconnect failed:', e.message)); }, 3000);
     }
   });
-  sock.ev.on('chats.set', ({ chats: list }: any) => { (list || []).forEach(upsertChat); saveStore(); emit('chats', listChats()); });
+  sock.ev.on('messaging-history.set', ({ chats: hChats, contacts: hContacts, messages: hMessages }: any) => {
+    (hChats || []).forEach(upsertChat);
+    (hContacts || []).forEach(upsertContact);
+    for (const m of hMessages || []) recordMessage(m, false);
+    saveStore();
+    emit('chats', listChats());
+    ensureGroupNames().catch(() => { /* ignore */ });
+  });
+  sock.ev.on('chats.set', ({ chats: list }: any) => { (list || []).forEach(upsertChat); saveStore(); emit('chats', listChats()); ensureGroupNames().catch(() => { /* ignore */ }); });
   sock.ev.on('chats.upsert', (list: any[]) => { (list || []).forEach(upsertChat); saveStore(); emit('chats', listChats()); });
-  sock.ev.on('contacts.upsert', (list: any[]) => {
-    for (const c of list || []) {
-      if (!c.id) continue;
-      const chat = chats.get(c.id);
-      if (chat && (c.name || c.verifiedName)) chat.name = c.name || c.verifiedName;
+  sock.ev.on('chats.update', (list: any[]) => { (list || []).forEach(upsertChat); saveStore(); emit('chats', listChats()); });
+  const onContacts = (list: any[]) => { (list || []).forEach(upsertContact); saveStore(); emit('chats', listChats()); };
+  sock.ev.on('contacts.upsert', onContacts);
+  sock.ev.on('contacts.update', onContacts);
+  sock.ev.on('groups.update', (list: any[]) => {
+    for (const g of list || []) {
+      if (g.id && g.subject) { const chat: ChatItem = chats.get(g.id) || { id: g.id }; chat.name = g.subject; chats.set(g.id, chat); }
     }
     saveStore();
+    emit('chats', listChats());
   });
   sock.ev.on('messages.upsert', ({ messages: list, type }: any) => {
     for (const m of list || []) recordMessage(m, type === 'notify');
@@ -288,7 +361,8 @@ async function connect(): Promise<void> {
 
 export async function sendText(jid: string, text: string): Promise<void> {
   if (!sock || state.status !== 'connected') throw new Error('WhatsApp is not connected');
-  const sent = await sock.sendMessage(jid, { text });
+  const target = jid.endsWith('@lid') ? (lidToPn.get(jid) || jid) : jid;
+  const sent = await sock.sendMessage(target, { text });
   if (sent) recordMessage(sent, false);
 }
 
