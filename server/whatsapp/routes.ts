@@ -88,6 +88,23 @@ whatsappRouter.get('/api/qr', async (req: Request, res: Response) => {
   res.json({ qr: await QRCode.toDataURL(qr, { margin: 1, width: 320 }) });
 });
 whatsappRouter.get('/api/chats', (req: Request, res: Response) => res.json(wa.listChats()));
+whatsappRouter.get('/api/me', (req: Request, res: Response) => res.json(wa.getMe()));
+whatsappRouter.get('/api/contacts', (req: Request, res: Response) => res.json(wa.listContacts()));
+whatsappRouter.get('/api/statuses', (req: Request, res: Response) => res.json(wa.listStatuses()));
+whatsappRouter.get('/api/avatar', async (req: Request, res: Response) => {
+  const jid = String(req.query.jid || '');
+  if (!jid) return res.status(400).json({ error: 'jid required' });
+  const url = await wa.getAvatarUrl(jid);
+  if (!url) return res.status(404).json({ error: 'no picture' });
+  try {
+    const up = await fetch(url);
+    if (!up.ok) return res.status(404).json({ error: 'no picture' });
+    const buf = Buffer.from(await up.arrayBuffer());
+    res.setHeader('Content-Type', up.headers.get('content-type') || 'image/jpeg');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.send(buf);
+  } catch { res.status(502).json({ error: 'fetch failed' }); }
+});
 whatsappRouter.get('/api/messages/:jid', (req: Request, res: Response) => res.json(wa.getMessages(req.params.jid)));
 whatsappRouter.post('/api/send', async (req: Request, res: Response) => {
   try {

@@ -10,8 +10,9 @@
 <div id="app">
   <aside id="sidebar">
     <header class="side-head">
-      <div>
-        <div class="title">WhatsApp Panel</div>
+      <span id="meavatar" class="avatar me-avatar">W</span>
+      <div class="me-stack">
+        <div id="mename" class="title">WhatsApp Panel</div>
         <div id="status" class="status">Starting…</div>
       </div>
       <div class="head-actions">
@@ -24,7 +25,10 @@
       <img id="qrimg" alt="QR code">
     </div>
     <div class="search-wrap"><input id="search" type="search" placeholder="Search chats"></div>
+    <div class="tabs"><button id="tab-chats" class="tab active">Chats</button><button id="tab-contacts" class="tab">Contacts</button><button id="tab-updates" class="tab">Updates</button></div>
     <div id="chatlist"></div>
+    <div id="contactlist" hidden></div>
+    <div id="statuslist" hidden></div>
     <footer class="side-foot">
       <button id="btn-wa-logout" class="danger" hidden>Disconnect WhatsApp</button>
     </footer>

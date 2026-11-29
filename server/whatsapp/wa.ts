@@ -20,7 +20,7 @@ const MAX_PER_CHAT = 300;
 
 export interface WaStatus { status: string; me: string | null; hasQr: boolean; lastError: string | null }
 export interface ChatItem { id: string; name?: string; unreadCount?: number; lastTime?: number; lastText?: string }
-export interface MsgItem { id: string; fromMe: boolean; text: string; ts: number; sender: string }
+export interface MsgItem { id: string; fromMe: boolean; text: string; ts: number; sender: string; status?: number }
 
 let sock: any = null;
 let state: WaStatus = { status: 'starting', me: null, hasQr: false, lastError: null };
@@ -46,6 +46,9 @@ let chats = new Map<string, ChatItem>();
 let messages = new Map<string, MsgItem[]>();
 let contacts = new Map<string, { name?: string; notify?: string }>();
 let lidToPn = new Map<string, string>();
+export interface StatusItem { id: string; text: string; ts: number }
+let statuses = new Map<string, StatusItem[]>();
+let statusNames = new Map<string, string>();
 
 async function loadStore(): Promise<void> {
   try {
@@ -56,6 +59,8 @@ async function loadStore(): Promise<void> {
     messages = new Map(Object.entries(parsed.messages || {}));
     contacts = new Map(Object.entries(parsed.contacts || {}));
     lidToPn = new Map(Object.entries(parsed.lidToPn || {}));
+    statuses = new Map(Object.entries(parsed.statuses || {}));
+    statusNames = new Map(Object.entries(parsed.statusNames || {}));
   } catch { /* first run */ }
 }
 let saveTimer: NodeJS.Timeout | null = null;
@@ -68,6 +73,8 @@ function saveStore(): void {
       messages: Object.fromEntries(messages),
       contacts: Object.fromEntries(contacts),
       lidToPn: Object.fromEntries(lidToPn),
+      statuses: Object.fromEntries(statuses),
+      statusNames: Object.fromEntries(statusNames),
     });
     getStateProvider().writeStore(content).catch((e: any) => console.error('[whatsapp] store save failed:', e.message));
   }, 800);
@@ -125,9 +132,45 @@ function upsertChat(c: any): void {
   });
 }
 
+function recordStatus(msg: any): void {
+  const sender: string | undefined = msg.key?.participantAlt || msg.key?.participant;
+  if (!sender || !msg.message) return;
+  const text = textOf(msg);
+  if (!text) return;
+  const item: StatusItem = {
+    id: msg.key.id,
+    text,
+    ts: msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now(),
+  };
+  const arr = statuses.get(sender) || [];
+  if (!arr.some(x => x.id === item.id)) {
+    arr.push(item);
+    arr.sort((a, b) => a.ts - b.ts);
+    while (arr.length > 20) arr.shift();
+    statuses.set(sender, arr);
+  }
+  if (msg.pushName) statusNames.set(sender, msg.pushName);
+  saveStore();
+  emit('statuses', listStatuses());
+}
+
+export function listStatuses(): { sender: string; name: string; items: StatusItem[]; lastTime: number }[] {
+  const cutoff = Date.now() - 24 * 3600 * 1000;
+  const out: { sender: string; name: string; items: StatusItem[]; lastTime: number }[] = [];
+  for (const [sender, items] of statuses) {
+    const fresh = items.filter(i => i.ts >= cutoff);
+    if (!fresh.length) continue;
+    const contact = contacts.get(sender) || (lidToPn.get(sender) ? contacts.get(lidToPn.get(sender)!) : undefined);
+    const name = contact?.name || statusNames.get(sender) || contact?.notify || sender.split('@')[0];
+    out.push({ sender, name, items: fresh, lastTime: fresh[fresh.length - 1].ts });
+  }
+  return out.sort((a, b) => b.lastTime - a.lastTime).slice(0, 100);
+}
+
 function recordMessage(msg: any, notify: boolean): void {
   let jid: string | undefined = msg.key?.remoteJid;
-  if (!jid || jid === 'status@broadcast' || !msg.message) return;
+  if (!jid || !msg.message) return;
+  if (jid === 'status@broadcast') { recordStatus(msg); return; }
   const alt = msg.key?.remoteJidAlt;
   if (jid.endsWith('@lid') && alt && String(alt).endsWith('@s.whatsapp.net')) {
     lidToPn.set(jid, String(alt));
@@ -141,6 +184,7 @@ function recordMessage(msg: any, notify: boolean): void {
     text,
     ts: msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now(),
     sender: msg.key.participantAlt || msg.key.participant || (msg.key.fromMe ? 'me' : jid),
+    status: (msg as any).status != null ? Number((msg as any).status) : undefined,
   };
   const arr = messages.get(jid) || [];
   if (!arr.some(x => x.id === item.id)) {
@@ -165,9 +209,42 @@ function recordMessage(msg: any, notify: boolean): void {
 
 export function listChats(): ChatItem[] {
   return [...chats.values()]
+    .filter(c => !(c.id.endsWith('@lid') && lidToPn.has(c.id)))
     .sort((a, b) => (b.lastTime || 0) - (a.lastTime || 0))
     .slice(0, 300)
     .map(c => ({ ...c, name: resolveName(c) }));
+}
+
+export function listContacts(): { id: string; name: string }[] {
+  const out = new Map<string, string>();
+  for (const [id, c] of contacts) {
+    if (!id.endsWith('@s.whatsapp.net')) continue;
+    const name = c.name || c.notify || id.split('@')[0];
+    if (name) out.set(id, name);
+  }
+  for (const c of chats.values()) {
+    if (c.id.endsWith('@s.whatsapp.net') && !out.has(c.id)) out.set(c.id, resolveName(c));
+  }
+  return [...out.entries()]
+    .map(([id, name]) => ({ id, name }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(0, 1000);
+}
+
+export function getMe(): { id: string | null; name: string | null } {
+  return { id: state.me, name: sock?.user?.name || null };
+}
+
+const avatarCache = new Map<string, { url: string | null; at: number }>();
+export async function getAvatarUrl(jid: string): Promise<string | null> {
+  if (!sock || state.status !== 'connected') return null;
+  const target = jid.endsWith('@lid') ? (lidToPn.get(jid) || jid) : jid;
+  const hit = avatarCache.get(target);
+  if (hit && Date.now() - hit.at < (hit.url ? 3600000 : 600000)) return hit.url;
+  let url: string | null = null;
+  try { url = (await sock.profilePictureUrl(target, 'preview')) || null; } catch { url = null; }
+  avatarCache.set(target, { url, at: Date.now() });
+  return url;
 }
 
 let groupFetchBusy = false;
@@ -356,6 +433,18 @@ async function connect(): Promise<void> {
   });
   sock.ev.on('messages.upsert', ({ messages: list, type }: any) => {
     for (const m of list || []) recordMessage(m, type === 'notify');
+  });
+  sock.ev.on('messages.update', (list: any[]) => {
+    for (const u of list || []) {
+      if (!u.key?.id || u.update?.status == null) continue;
+      let jid: string | undefined = u.key.remoteJid;
+      if (!jid) continue;
+      const alt = u.key.remoteJidAlt;
+      if (jid.endsWith('@lid') && alt && String(alt).endsWith('@s.whatsapp.net')) jid = String(alt);
+      const arr = messages.get(jid);
+      const item = arr?.find(x => x.id === u.key.id);
+      if (item) { item.status = Number(u.update.status); saveStore(); emit('message', { jid, message: item, update: true }); }
+    }
   });
 }
 
