@@ -121,6 +121,20 @@ function chatRow(c, opts) {
     </button>`;
 }
 
+// Design batch: friendly empty states (inline SVG mark + one line) and
+// shimmer skeleton rows shown while a list is loading.
+const EMPTY_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`;
+function emptyStateHtml(text) {
+  return `<div class="empty-state">${EMPTY_SVG}<p>${escapeHtml(text)}</p></div>`;
+}
+function skeletonHtml(n) {
+  let out = '';
+  for (let i = 0; i < (n || 6); i++) {
+    out += `<div class="skeleton-row" aria-hidden="true"><span class="skeleton-avatar"></span><span class="skeleton-lines"><span class="skeleton-line w70"></span><span class="skeleton-line w45"></span></span></div>`;
+  }
+  return out;
+}
+
 function renderChats() {
   const q = searchValue();
   const list = allChats.filter(c => !q || (c.name || '').toLowerCase().includes(q) || c.id.includes(q));
@@ -129,7 +143,7 @@ function renderChats() {
   box.innerHTML = list.map(c => chatRow(c, {
     time: `<span class="chat-time ${c.unreadCount ? 'unread' : ''}">${fmtTime(c.lastTime)}</span>`,
     sub: `<span class="chat-last">${escapeHtml(c.lastText || '')}</span>${c.unreadCount ? `<span class="badge">${c.unreadCount}</span>` : ''}`,
-  })).join('') || '<p class="muted chatlist-empty">No chats yet. They appear here after connecting.</p>';
+  })).join('') || emptyStateHtml('No chats yet. They appear here after connecting.');
   for (const el of box.querySelectorAll('.chat')) {
     el.addEventListener('click', () => openChat(decodeURIComponent(el.dataset.jid)));
   }
@@ -225,10 +239,13 @@ function renderMessages(msgs) {
   if (!box) return;
   let html = '';
   let lastDay = '';
+  const now = Date.now();
   for (const m of currentMessages) {
     const day = new Date(m.ts).toDateString();
     if (day !== lastDay) { html += `<div class="datechip">${escapeHtml(dayLabel(m.ts))}</div>`; lastDay = day; }
-    html += bubble(m, currentJid);
+    // Design batch: only genuinely new messages pop in; history renders flat.
+    const fresh = m.ts && (now - Number(m.ts)) < 3000;
+    html += bubble(m, currentJid).replace('class="msg ', `class="msg ${fresh ? 'msg-new ' : ''}`);
   }
   box.innerHTML = html;
   applyChatSearch();
@@ -247,7 +264,7 @@ function renderContacts() {
   if (!box) return;
   box.innerHTML = list.map(c => chatRow(c, {
     sub: `<span class="chat-last">${escapeHtml(numberLabel(c.id))}</span>`,
-  })).join('') || '<p class="muted chatlist-empty">No contacts yet. Contacts appear here after connecting.</p>';
+  })).join('') || emptyStateHtml('No contacts yet. Contacts appear here after connecting.');
   for (const el of box.querySelectorAll('.chat')) {
     el.addEventListener('click', () => openChat(decodeURIComponent(el.dataset.jid)));
   }
@@ -278,7 +295,7 @@ function renderStatuses(groups) {
         <span class="chat-sub"><span class="chat-last">${escapeHtml(summary)}</span><span class="status-dot" aria-hidden="true"></span></span>
       </span>
     </button>`;
-  }).join('') || '<p class="muted chatlist-empty">No status updates in the last 24 hours.</p>';
+  }).join('') || emptyStateHtml('No status updates in the last 24 hours.');
   for (const el of box.querySelectorAll('.chat')) {
     const sender = decodeURIComponent(el.dataset.jid);
     el.addEventListener('click', () => openProfile(sender, el));
@@ -325,13 +342,19 @@ async function openChat(jid) {
   const empty = $('empty');
   if (empty) empty.hidden = true;
   const view = $('chatview');
-  if (view) view.hidden = false;
+  if (view) {
+    view.hidden = false;
+    // Design batch: slide the chat view in on every open.
+    view.classList.remove('view-in');
+    void view.offsetWidth;
+    view.classList.add('view-in');
+  }
   const composer = $('composer');
   if (composer) composer.hidden = false;
   await refreshMessages();
   renderChats();
   const input = $('msginput');
-  if (input && window.matchMedia('(min-width: 721px)').matches) input.focus();
+  if (input && window.matchMedia('(min-width: 641px)').matches) input.focus();
 }
 async function refreshMessages() {
   if (!currentJid) return;
@@ -800,6 +823,9 @@ socket.on('message', ({ jid, update }) => {
 });
 
 (async () => {
+  // Design batch: skeleton rows while the first chat list loads.
+  const cl = $('chatlist');
+  if (cl) cl.innerHTML = skeletonHtml(6);
   const r = await api('status');
   if (r.ok) renderStatus(await r.json());
   const rc = await api('chats');
