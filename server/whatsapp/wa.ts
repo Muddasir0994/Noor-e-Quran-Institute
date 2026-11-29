@@ -5,6 +5,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import crypto from 'crypto';
 import pino from 'pino';
 import {
   makeWASocket,
@@ -12,15 +13,115 @@ import {
   DisconnectReason,
   fetchLatestBaileysVersion,
   BufferJSON,
+  downloadMediaMessage,
 } from '@whiskeysockets/baileys';
-import { AUTH_DIR, makeBackup, backupSoon, registerStateProvider, getStateProvider } from './backup';
+import { AUTH_DIR, WA_DATA_DIR, makeBackup, backupSoon, registerStateProvider, getStateProvider } from './backup';
 import { isSupabaseConfigured, kvGet, kvSet, kvDelete, kvList } from './store';
 
 const MAX_PER_CHAT = 300;
 
 export interface WaStatus { status: string; me: string | null; hasQr: boolean; lastError: string | null }
 export interface ChatItem { id: string; name?: string; unreadCount?: number; lastTime?: number; lastText?: string }
-export interface MsgItem { id: string; fromMe: boolean; text: string; ts: number; sender: string; status?: number }
+export interface MsgItem { id: string; fromMe: boolean; text: string; ts: number; sender: string; status?: number; media?: boolean }
+export interface ProfileInfo {
+  jid: string;
+  name: string;
+  about: string | null;
+  isGroup: boolean;
+  participants?: number;
+  description?: string | null;
+}
+
+// ---------- image media ----------
+// Image bytes are kept OUT of the message store JSON: each picture is its own
+// record under the key `media:<chatJid>:<messageId>` holding base64. That is a
+// row in wa_panel_store when Supabase is configured, otherwise a file under
+// data/whatsapp/media. The message record only carries `media: true`.
+const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
+const MEDIA_DIR = path.join(WA_DATA_DIR, 'media');
+const mediaKey = (chatJid: string, id: string): string => `media:${chatJid}:${id}`;
+const mediaPath = (key: string): string =>
+  path.join(MEDIA_DIR, `${crypto.createHash('sha1').update(key).digest('hex')}.b64`);
+
+async function readMediaRaw(chatJid: string, id: string): Promise<string | null> {
+  const key = mediaKey(chatJid, id);
+  try {
+    if (isSupabaseConfigured()) {
+      const v = await kvGet(key);
+      return typeof v === 'string' && v ? v : null;
+    }
+    return fs.readFileSync(mediaPath(key), 'utf8') || null;
+  } catch { return null; }
+}
+
+async function writeMediaRaw(chatJid: string, id: string, b64: string): Promise<void> {
+  const key = mediaKey(chatJid, id);
+  if (isSupabaseConfigured()) { await kvSet(key, b64); return; }
+  await fs.promises.mkdir(MEDIA_DIR, { recursive: true });
+  await fs.promises.writeFile(mediaPath(key), b64);
+}
+
+export async function getMedia(chatJid: string, messageId: string): Promise<Buffer | null> {
+  const b64 = await readMediaRaw(chatJid, messageId);
+  if (!b64) return null;
+  const buf = Buffer.from(b64, 'base64');
+  return buf.length ? buf : null;
+}
+
+function imageOf(msg: any): any | null {
+  let m = msg?.message || {};
+  for (const wrap of ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'editedMessage', 'documentWithCaptionMessage']) {
+    if (m[wrap]?.message) m = m[wrap].message;
+  }
+  return m.imageMessage || null;
+}
+
+const mediaTried = new Set<string>();
+const mediaQueue: Array<{ chatJid: string; msg: any; onStored: (ok: boolean) => void }> = [];
+let mediaBusy = 0;
+const MEDIA_CONCURRENCY = 2;
+
+async function storeImage(job: { chatJid: string; msg: any }): Promise<boolean> {
+  const id = String(job.msg.key.id);
+  const img = imageOf(job.msg);
+  const declared = Number(img?.fileLength || 0);
+  if (declared && declared > MAX_IMAGE_BYTES) return false;
+  if (!sock || state.status !== 'connected') return false;
+  if (await readMediaRaw(job.chatJid, id)) return true; // already stored
+  const downloaded: any = await downloadMediaMessage(job.msg, 'buffer', {}, {
+    logger: pino({ level: 'silent' }),
+    reuploadRequest: sock.updateMediaMessage,
+  });
+  const bytes = Buffer.isBuffer(downloaded) ? downloaded : Buffer.from(downloaded || []);
+  if (!bytes.length || bytes.length > MAX_IMAGE_BYTES) return false;
+  await writeMediaRaw(job.chatJid, id, bytes.toString('base64'));
+  return true;
+}
+
+function pumpMedia(): void {
+  while (mediaBusy < MEDIA_CONCURRENCY && mediaQueue.length) {
+    const job = mediaQueue.shift()!;
+    mediaBusy++;
+    storeImage(job)
+      .then(ok => job.onStored(ok))
+      .catch(() => job.onStored(false))
+      .finally(() => { mediaBusy--; pumpMedia(); });
+  }
+}
+
+// Download an image in the background at most once per (chat, message).
+// `stored` is called with false for non-images, oversized pictures and
+// failures, so callers can just flip their media flag when it is true.
+function queueMedia(chatJid: string, msg: any, onStored: (ok: boolean) => void): void {
+  const id = msg?.key?.id;
+  if (!id || !imageOf(msg)) { onStored(false); return; }
+  const key = mediaKey(chatJid, id);
+  if (mediaTried.has(key)) return;
+  mediaTried.add(key);
+  if (mediaTried.size > 4000) mediaTried.clear();
+  mediaQueue.push({ chatJid, msg, onStored });
+  pumpMedia();
+}
 
 let sock: any = null;
 let state: WaStatus = { status: 'starting', me: null, hasQr: false, lastError: null };
@@ -46,7 +147,7 @@ let chats = new Map<string, ChatItem>();
 let messages = new Map<string, MsgItem[]>();
 let contacts = new Map<string, { name?: string; notify?: string }>();
 let lidToPn = new Map<string, string>();
-export interface StatusItem { id: string; text: string; ts: number }
+export interface StatusItem { id: string; text: string; ts: number; media?: boolean }
 let statuses = new Map<string, StatusItem[]>();
 let statusNames = new Map<string, string>();
 
@@ -152,6 +253,19 @@ function recordStatus(msg: any): void {
   if (msg.pushName) statusNames.set(sender, msg.pushName);
   saveStore();
   emit('statuses', listStatuses());
+  // Image statuses keep their bytes under the pseudo chat key
+  // `status:<sender>` so /api/media serves them with the same endpoint; the
+  // item only flips to media:true once the download actually succeeded.
+  if (imageOf(msg)) {
+    queueMedia(`status:${sender}`, msg, (ok) => {
+      if (!ok) return;
+      const live = (statuses.get(sender) || []).find(x => x.id === item.id);
+      if (!live) return;
+      live.media = true;
+      saveStore();
+      emit('statuses', listStatuses());
+    });
+  }
 }
 
 export function listStatuses(): { sender: string; name: string; items: StatusItem[]; lastTime: number }[] {
@@ -205,6 +319,19 @@ function recordMessage(msg: any, notify: boolean): void {
   saveStore();
   emit('message', { jid, message: item });
   emit('chats', listChats());
+  // Store the picture bytes in the background, then tell the open panel to
+  // re-render so the bubble swaps to the image without a reload.
+  const mediaJid: string = jid;
+  if (imageOf(msg)) {
+    queueMedia(mediaJid, msg, (ok) => {
+      if (!ok) return;
+      const rec = (messages.get(mediaJid) || []).find(x => x.id === item.id);
+      if (!rec) return;
+      rec.media = true;
+      saveStore();
+      emit('message', { jid: mediaJid, message: rec, update: true });
+    });
+  }
 }
 
 export function listChats(): ChatItem[] {
@@ -215,20 +342,38 @@ export function listChats(): ChatItem[] {
     .map(c => ({ ...c, name: resolveName(c) }));
 }
 
+const isDirectJid = (id: string): boolean =>
+  id.endsWith('@s.whatsapp.net') || id.endsWith('@lid') || id.endsWith('@c.us');
+// A @lid chat is the same person as its @s.whatsapp.net number once Baileys
+// has told us the pairing; canonicalise so one person never appears twice.
+const toPn = (id: string): string => (id.endsWith('@lid') ? (lidToPn.get(id) || id) : id);
+
+// Best display name for a person: saved contact name, then push name, then
+// chat name, then the number.
+function personName(pn: string): string {
+  const contact = contacts.get(pn);
+  if (contact?.name) return contact.name;
+  if (contact?.notify) return contact.notify;
+  const chatName = chats.get(pn)?.name;
+  if (chatName && chatName !== pn.split('@')[0]) return chatName;
+  const statusName = statusNames.get(pn);
+  if (statusName) return statusName;
+  return pn.split('@')[0];
+}
+
+// Every person we know: address-book contacts and anyone we have a 1-to-1
+// chat with. Groups, broadcasts and newsletters are not people, so they are
+// left out; @lid entries are folded into their phone number when known.
 export function listContacts(): { id: string; name: string }[] {
-  const out = new Map<string, string>();
-  for (const [id, c] of contacts) {
-    if (!id.endsWith('@s.whatsapp.net')) continue;
-    const name = c.name || c.notify || id.split('@')[0];
-    if (name) out.set(id, name);
+  const ids = new Set<string>();
+  for (const id of contacts.keys()) if (isDirectJid(id)) ids.add(toPn(id));
+  for (const c of chats.values()) if (isDirectJid(c.id)) ids.add(toPn(c.id));
+  const out: { id: string; name: string }[] = [];
+  for (const id of ids) {
+    const name = personName(id);
+    if (name) out.push({ id, name });
   }
-  for (const c of chats.values()) {
-    if (c.id.endsWith('@s.whatsapp.net') && !out.has(c.id)) out.set(c.id, resolveName(c));
-  }
-  return [...out.entries()]
-    .map(([id, name]) => ({ id, name }))
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .slice(0, 1000);
+  return out.sort((a, b) => a.name.localeCompare(b.name)).slice(0, 1000);
 }
 
 export function getMe(): { id: string | null; name: string | null } {
@@ -236,15 +381,47 @@ export function getMe(): { id: string | null; name: string | null } {
 }
 
 const avatarCache = new Map<string, { url: string | null; at: number }>();
-export async function getAvatarUrl(jid: string): Promise<string | null> {
+export async function getAvatarUrl(jid: string, size: 'preview' | 'image' = 'preview'): Promise<string | null> {
   if (!sock || state.status !== 'connected') return null;
-  const target = jid.endsWith('@lid') ? (lidToPn.get(jid) || jid) : jid;
-  const hit = avatarCache.get(target);
+  const target = toPn(jid);
+  const key = `${target}:${size}`;
+  const hit = avatarCache.get(key);
   if (hit && Date.now() - hit.at < (hit.url ? 3600000 : 600000)) return hit.url;
   let url: string | null = null;
-  try { url = (await sock.profilePictureUrl(target, 'preview')) || null; } catch { url = null; }
-  avatarCache.set(target, { url, at: Date.now() });
+  try { url = (await sock.profilePictureUrl(target, size)) || null; } catch { url = null; }
+  avatarCache.set(key, { url, at: Date.now() });
   return url;
+}
+
+// What WhatsApp Web shows when the chat header is clicked: name, about text,
+// and for groups the member count and description.
+export async function getProfile(jid: string): Promise<ProfileInfo> {
+  const target = isDirectJid(jid) ? toPn(jid) : jid;
+  const isGroup = target.endsWith('@g.us');
+  const info: ProfileInfo = {
+    jid: target,
+    name: isGroup ? (chats.get(target)?.name || target.split('@')[0]) : personName(target),
+    about: null,
+    isGroup,
+  };
+  if (!sock || state.status !== 'connected') return info;
+  if (isGroup) {
+    try {
+      const meta = await sock.groupMetadata(target);
+      if (meta) {
+        info.participants = meta.participants?.length || 0;
+        info.description = (meta as any).desc || null;
+        if (meta.subject) info.name = meta.subject;
+      }
+    } catch { /* group metadata may be unavailable */ }
+  } else {
+    try {
+      const res: any = await sock.fetchStatus(target);
+      const about = res && typeof res.status === 'string' ? res.status.trim() : '';
+      info.about = about || null;
+    } catch { info.about = null; }
+  }
+  return info;
 }
 
 let groupFetchBusy = false;

@@ -32,9 +32,17 @@ function dayLabel(ts) {
   if (d.toDateString() === yday.toDateString()) return 'Yesterday';
   return d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
 }
+function searchValue() {
+  const el = $('search');
+  return el ? el.value.trim().toLowerCase() : '';
+}
+function numberLabel(jid) {
+  return '+' + String(jid || '').split('@')[0];
+}
 
 function renderStatus(s) {
   const el = $('status');
+  if (!el) return;
   const map = {
     connected: `Connected: ${s.me || ''}`,
     qr: 'Not connected. Scan the QR code below.',
@@ -64,9 +72,23 @@ function initials(name) { const p = String(name || '?').trim().split(/\s+/); ret
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
-function avatarHtml(jid, name, cls) {
+// opts.size === 'large' asks the server for the full-size profile picture;
+// opts.thumb overlays a status preview image on top of the avatar.
+function avatarHtml(jid, name, cls, opts) {
+  opts = opts || {};
   const label = name || jid || '?';
-  return `<span class="avatar ${cls || ''}" style="background:${avatarColor(label)}"><span class="av-ini">${escapeHtml(initials(label))}</span><img alt="" loading="lazy" src="${base}api/avatar?jid=${encodeURIComponent(jid)}" onerror="this.remove()"></span>`;
+  const sizeQ = opts.size === 'large' ? '&size=large' : '';
+  const thumb = opts.thumb
+    ? `<img class="status-thumb" alt="" loading="lazy" src="${opts.thumb}" onerror="this.remove()">`
+    : '';
+  return `<span class="avatar ${cls || ''}" style="background:${avatarColor(label)}"><span class="av-ini">${escapeHtml(initials(label))}</span><img alt="" loading="lazy" src="${base}api/avatar?jid=${encodeURIComponent(jid)}${sizeQ}" onerror="this.remove()">${thumb}</span>`;
+}
+function swapAvatar(id, html) {
+  const el = $(id);
+  if (!el) return;
+  const withId = html.replace('class="avatar', `id="${id}" class="avatar`);
+  el.outerHTML = withId;
+  if (!$(id)) el.id = id; // never leave the slot unreachable
 }
 
 async function loadMe() {
@@ -76,25 +98,35 @@ async function loadMe() {
     const me = await r.json();
     if (me.id) {
       myJid = `${me.id}@s.whatsapp.net`;
-      $('mename').textContent = me.name || 'WhatsApp Panel';
-      const av = $('meavatar');
-      av.outerHTML = avatarHtml(myJid, me.name || me.id, 'me-avatar').replace('class="avatar', 'id="meavatar" class="avatar');
+      const nameEl = $('mename');
+      if (nameEl) nameEl.textContent = me.name || 'WhatsApp Panel';
+      swapAvatar('meavatar', avatarHtml(myJid, me.name || me.id, 'me-avatar'));
     }
   } catch (_) {}
 }
 
+function chatRow(c, opts) {
+  opts = opts || {};
+  const active = c.id === currentJid ? ' active' : '';
+  return `<button type="button" class="chat${active}" data-jid="${encodeURIComponent(c.id)}">
+      ${avatarHtml(c.id, c.name || c.id, '', opts.avatarOpts)}
+      <span class="chat-body">
+        <span class="chat-top"><span class="chat-name">${escapeHtml(c.name || c.id)}</span>${opts.time || ''}</span>
+        <span class="chat-sub">${opts.sub || ''}</span>
+      </span>
+    </button>`;
+}
+
 function renderChats() {
-  const q = $('search').value.trim().toLowerCase();
+  const q = searchValue();
   const list = allChats.filter(c => !q || (c.name || '').toLowerCase().includes(q) || c.id.includes(q));
-  $('chatlist').innerHTML = list.map(c => `
-    <div class="chat ${c.id === currentJid ? 'active' : ''}" data-jid="${encodeURIComponent(c.id)}">
-      ${avatarHtml(c.id, c.name || c.id)}
-      <div class="chat-body">
-        <div class="chat-top"><span class="chat-name">${escapeHtml(c.name || c.id)}</span><span class="chat-time ${c.unreadCount ? 'unread' : ''}">${fmtTime(c.lastTime)}</span></div>
-        <div class="chat-sub"><span class="chat-last">${escapeHtml(c.lastText || '')}</span>${c.unreadCount ? `<span class="badge">${c.unreadCount}</span>` : ''}</div>
-      </div>
-    </div>`).join('') || '<p class="muted chatlist-empty">No chats yet. They appear here after connecting.</p>';
-  for (const el of document.querySelectorAll('.chat')) {
+  const box = $('chatlist');
+  if (!box) return;
+  box.innerHTML = list.map(c => chatRow(c, {
+    time: `<span class="chat-time ${c.unreadCount ? 'unread' : ''}">${fmtTime(c.lastTime)}</span>`,
+    sub: `<span class="chat-last">${escapeHtml(c.lastText || '')}</span>${c.unreadCount ? `<span class="badge">${c.unreadCount}</span>` : ''}`,
+  })).join('') || '<p class="muted chatlist-empty">No chats yet. They appear here after connecting.</p>';
+  for (const el of box.querySelectorAll('.chat')) {
     el.addEventListener('click', () => openChat(decodeURIComponent(el.dataset.jid)));
   }
 }
@@ -102,23 +134,37 @@ function renderChats() {
 function ticks(m) {
   if (!m.fromMe) return '';
   const s = m.status == null ? 2 : m.status;
-  if (s >= 4) return '<span class="ticks read">&#10003;&#10003;</span>';
-  if (s === 3) return '<span class="ticks">&#10003;&#10003;</span>';
-  if (s === 2) return '<span class="ticks">&#10003;</span>';
-  return '<span class="ticks">&#9719;</span>';
+  if (s >= 4) return '<span class="ticks read" aria-label="read">&#10003;&#10003;</span>';
+  if (s === 3) return '<span class="ticks" aria-label="delivered">&#10003;&#10003;</span>';
+  if (s === 2) return '<span class="ticks" aria-label="sent">&#10003;</span>';
+  return '<span class="ticks" aria-label="pending">&#9719;</span>';
 }
-function bubble(m) {
-  return `<div class="bubble ${m.fromMe ? 'me' : 'them'}"><span class="txt">${escapeHtml(m.text)}</span><span class="btime">${fmtClock(m.ts)}${ticks(m)}</span></div>`;
+function captionOf(m) {
+  return String((m && m.text) || '').replace(/^\[Photo\]\s*/, '').trim();
+}
+function mediaUrl(jid, id) {
+  return `${base}api/media?jid=${encodeURIComponent(jid)}&id=${encodeURIComponent(id)}`;
+}
+function bubble(m, jid) {
+  const caption = captionOf(m);
+  const hasImg = !!m.media;
+  const img = hasImg
+    ? `<img class="bubble-img" src="${mediaUrl(jid, m.id)}" alt="${escapeHtml(caption || 'Photo')}" loading="lazy" onerror="this.remove()">`
+    : '';
+  const text = hasImg && !caption ? '' : `<span class="txt">${escapeHtml(hasImg ? caption : m.text)}</span>`;
+  return `<div class="bubble ${m.fromMe ? 'me' : 'them'}${hasImg ? ' has-media' : ''}">${img}${text}<span class="btime">${fmtClock(m.ts)}${ticks(m)}</span></div>`;
 }
 function renderMessages(msgs) {
+  const box = $('messages');
+  if (!box) return;
   let html = '';
   let lastDay = '';
-  for (const m of msgs) {
+  for (const m of msgs || []) {
     const day = new Date(m.ts).toDateString();
     if (day !== lastDay) { html += `<div class="datechip">${escapeHtml(dayLabel(m.ts))}</div>`; lastDay = day; }
-    html += bubble(m);
+    html += bubble(m, currentJid);
   }
-  $('messages').innerHTML = html;
+  box.innerHTML = html;
 }
 
 async function loadContacts() {
@@ -128,17 +174,14 @@ async function loadContacts() {
   } catch (_) {}
 }
 function renderContacts() {
-  const q = $('search').value.trim().toLowerCase();
-  const list = allContacts.filter(c => !q || c.name.toLowerCase().includes(q) || c.id.includes(q));
-  $('contactlist').innerHTML = list.map(c => `
-    <div class="chat ${c.id === currentJid ? 'active' : ''}" data-jid="${encodeURIComponent(c.id)}">
-      ${avatarHtml(c.id, c.name)}
-      <div class="chat-body">
-        <div class="chat-top"><span class="chat-name">${escapeHtml(c.name)}</span></div>
-        <div class="chat-sub"><span class="chat-last">+${escapeHtml(c.id.split('@')[0])}</span></div>
-      </div>
-    </div>`).join('') || '<p class="muted chatlist-empty">No contacts yet. Contacts appear here after connecting.</p>';
-  for (const el of $('contactlist').querySelectorAll('.chat')) {
+  const q = searchValue();
+  const list = allContacts.filter(c => !q || (c.name || '').toLowerCase().includes(q) || c.id.includes(q));
+  const box = $('contactlist');
+  if (!box) return;
+  box.innerHTML = list.map(c => chatRow(c, {
+    sub: `<span class="chat-last">${escapeHtml(numberLabel(c.id))}</span>`,
+  })).join('') || '<p class="muted chatlist-empty">No contacts yet. Contacts appear here after connecting.</p>';
+  for (const el of box.querySelectorAll('.chat')) {
     el.addEventListener('click', () => openChat(decodeURIComponent(el.dataset.jid)));
   }
 }
@@ -148,28 +191,46 @@ async function loadStatuses() {
     if (r.ok) renderStatuses(await r.json());
   } catch (_) {}
 }
+function lastMediaItem(g) {
+  const items = (g.items || []).filter(i => i.media);
+  return items.length ? items[items.length - 1] : null;
+}
 function renderStatuses(groups) {
-  const q = $('search').value.trim().toLowerCase();
-  const list = (groups || []).filter(g => !q || g.name.toLowerCase().includes(q));
-  $('statuslist').innerHTML = list.map(g => `
-    <div class="chat" data-jid="${encodeURIComponent(g.sender)}">
-      ${avatarHtml(g.sender, g.name)}
-      <div class="chat-body">
-        <div class="chat-top"><span class="chat-name">${escapeHtml(g.name)}</span><span class="chat-time">${fmtTime(g.lastTime)}</span></div>
-        <div class="chat-sub"><span class="chat-last">${escapeHtml(g.items[g.items.length - 1].text)}${g.items.length > 1 ? ` · ${g.items.length} updates` : ''}</span><span class="status-dot"></span></div>
-      </div>
-    </div>`).join('') || '<p class="muted chatlist-empty">No status updates in the last 24 hours.</p>';
-  for (const el of $('statuslist').querySelectorAll('.chat')) {
-    el.addEventListener('click', () => openChat(decodeURIComponent(el.dataset.jid)));
+  const q = searchValue();
+  const list = (groups || []).filter(g => !q || (g.name || '').toLowerCase().includes(q));
+  const box = $('statuslist');
+  if (!box) return;
+  box.innerHTML = list.map(g => {
+    const shot = lastMediaItem(g);
+    const last = g.items[g.items.length - 1];
+    const summary = `${(last.text || '').replace(/^\[Photo\]\s*/, '').trim() || 'Photo'}${g.items.length > 1 ? ` · ${g.items.length} updates` : ''}`;
+    return `<button type="button" class="chat status-row" data-jid="${encodeURIComponent(g.sender)}" aria-haspopup="dialog">
+      ${avatarHtml(g.sender, g.name, '', { thumb: shot ? mediaUrl('status:' + g.sender, shot.id) : null })}
+      <span class="chat-body">
+        <span class="chat-top"><span class="chat-name">${escapeHtml(g.name)}</span><span class="chat-time">${fmtTime(g.lastTime)}</span></span>
+        <span class="chat-sub"><span class="chat-last">${escapeHtml(summary)}</span><span class="status-dot" aria-hidden="true"></span></span>
+      </span>
+    </button>`;
+  }).join('') || '<p class="muted chatlist-empty">No status updates in the last 24 hours.</p>';
+  for (const el of box.querySelectorAll('.chat')) {
+    const sender = decodeURIComponent(el.dataset.jid);
+    el.addEventListener('click', () => openProfile(sender, el));
   }
 }
 function setView(v) {
-  $('tab-chats').classList.toggle('active', v === 'chats');
-  $('tab-contacts').classList.toggle('active', v === 'contacts');
-  $('tab-updates').classList.toggle('active', v === 'updates');
-  $('chatlist').hidden = v !== 'chats';
-  $('contactlist').hidden = v !== 'contacts';
-  $('statuslist').hidden = v !== 'updates';
+  const views = { chats: 'tab-chats', contacts: 'tab-contacts', updates: 'tab-updates' };
+  for (const [name, id] of Object.entries(views)) {
+    const tab = $(id);
+    if (!tab) continue;
+    const on = name === v;
+    tab.classList.toggle('active', on);
+    tab.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  const lists = { chats: 'chatlist', contacts: 'contactlist', updates: 'statuslist' };
+  for (const [name, id] of Object.entries(lists)) {
+    const el = $(id);
+    if (el) el.hidden = name !== v;
+  }
   if (v === 'contacts') loadContacts();
   if (v === 'updates') loadStatuses();
 }
@@ -178,53 +239,136 @@ $('tab-contacts').addEventListener('click', () => setView('contacts'));
 $('tab-updates').addEventListener('click', () => setView('updates'));
 
 async function openChat(jid) {
+  if (!jid) return;
   currentJid = jid;
   const chat = allChats.find(c => c.id === jid);
   const contact = allContacts.find(c => c.id === jid);
-  const label = chat ? (chat.name || jid) : (contact ? contact.name : jid);
-  $('chatname').textContent = label;
-  $('chatavatar').outerHTML = avatarHtml(jid, label, 'head-avatar').replace('class="avatar', 'id="chatavatar" class="avatar');
+  const label = (chat && chat.name) || (contact && contact.name) || numberLabel(jid);
+  const nameEl = $('chatname');
+  if (nameEl) nameEl.textContent = label;
+  const profileBtn = $('btn-profile');
+  if (profileBtn) profileBtn.setAttribute('aria-label', `Show profile for ${label}`);
+  swapAvatar('chatavatar', avatarHtml(jid, label, 'head-avatar'));
   document.body.classList.add('in-chat');
-  $('empty').hidden = true;
-  $('chatview').hidden = false;
+  const empty = $('empty');
+  if (empty) empty.hidden = true;
+  const view = $('chatview');
+  if (view) view.hidden = false;
+  const composer = $('composer');
+  if (composer) composer.hidden = false;
   await refreshMessages();
   renderChats();
+  const input = $('msginput');
+  if (input && window.matchMedia('(min-width: 721px)').matches) input.focus();
 }
 async function refreshMessages() {
   if (!currentJid) return;
-  const nearBottom = $('messages').scrollHeight - $('messages').scrollTop - $('messages').clientHeight < 140;
+  const box = $('messages');
+  if (!box) return;
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
   const r = await api('messages/' + encodeURIComponent(currentJid));
+  if (!r.ok) return;
   const msgs = await r.json();
   renderMessages(msgs);
   if (nearBottom) scrollBottom();
 }
-$('btn-back').addEventListener('click', () => { document.body.classList.remove('in-chat'); });
-function scrollBottom() { const el = $('messages'); el.scrollTop = el.scrollHeight; }
+$('btn-back').addEventListener('click', () => {
+  document.body.classList.remove('in-chat');
+  const list = document.querySelector('#chatlist .chat');
+  if (list) list.focus();
+});
+function scrollBottom() { const el = $('messages'); if (el) el.scrollTop = el.scrollHeight; }
 
 $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const text = $('msginput').value.trim();
+  const input = $('msginput');
+  const text = input.value.trim();
   if (!text || !currentJid) return;
-  $('msginput').value = '';
+  input.value = '';
   const r = await api('send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jid: currentJid, text }) });
-  if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.error || 'Could not send'); $('msginput').value = text; }
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    announce(j.error || 'Could not send the message. Try again.');
+    input.value = text;
+  }
 });
-$('search').addEventListener('input', () => { renderChats(); renderContacts(); loadStatuses(); });
+$('search').addEventListener('input', () => { renderChats(); renderContacts(); renderStatuses(lastStatuses); });
 $('btn-wa-logout').addEventListener('click', async () => {
   if (!confirm('Disconnect this WhatsApp number from the panel?')) return;
   await api('wa-logout', { method: 'POST' });
+});
+
+// ---- profile panel ----
+let profileOpener = null;
+function announce(text) {
+  const el = $('live');
+  if (el) el.textContent = text || '';
+}
+function trapFocus(e, panel) {
+  const nodes = panel.querySelectorAll('button:not([hidden]), a[href], input:not([hidden]), [tabindex]:not([tabindex="-1"])');
+  if (!nodes.length) return;
+  const first = nodes[0], last = nodes[nodes.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+}
+async function openProfile(jid, opener) {
+  if (!jid) return;
+  const panel = $('profilepanel');
+  if (!panel) return;
+  profileOpener = opener || document.activeElement;
+  const label = numberLabel(jid);
+  $('profile-name').textContent = label;
+  $('profile-sub').textContent = '';
+  $('profile-kind').textContent = '';
+  $('profile-photo').innerHTML = avatarHtml(jid, label, 'profile-avatar', { size: 'large' });
+  $('profile-about-label').textContent = 'About';
+  $('profile-about').textContent = 'Loading…';
+  panel.hidden = false;
+  $('btn-close-profile').focus();
+  try {
+    const r = await api('profile?jid=' + encodeURIComponent(jid));
+    if (!r.ok) throw new Error('profile');
+    const p = await r.json();
+    const name = p.name || label;
+    $('profile-name').textContent = name;
+    $('profile-kind').textContent = p.isGroup ? 'Group' : 'Contact';
+    $('profile-sub').textContent = p.isGroup ? `${p.participants || 0} members` : numberLabel(p.jid || jid);
+    $('profile-photo').innerHTML = avatarHtml(p.jid || jid, name, 'profile-avatar', { size: 'large' });
+    $('profile-about-label').textContent = p.isGroup ? 'Description' : 'About';
+    $('profile-about').textContent = (p.isGroup ? p.description : p.about) || (p.isGroup ? 'No description' : 'No about text');
+  } catch (_) {
+    $('profile-about').textContent = 'Could not load this profile.';
+  }
+}
+function closeProfile() {
+  const panel = $('profilepanel');
+  if (!panel || panel.hidden) return;
+  panel.hidden = true;
+  if (profileOpener && typeof profileOpener.focus === 'function') profileOpener.focus();
+  profileOpener = null;
+}
+$('profilepanel').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeProfile(); });
+$('btn-close-profile').addEventListener('click', closeProfile);
+$('btn-profile').addEventListener('click', () => openProfile(currentJid, $('btn-profile')));
+document.addEventListener('keydown', (e) => {
+  const panel = $('profilepanel');
+  if (!panel || panel.hidden) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeProfile(); }
+  else if (e.key === 'Tab') trapFocus(e, panel);
 });
 
 // ---- backups ----
 async function loadBackups() {
   const r = await api('backups');
   const list = await r.json();
-  $('backuplist').innerHTML = list.length ? list.map(b => `
+  const box = $('backuplist');
+  if (!box) return;
+  box.innerHTML = list.length ? list.map(b => `
     <div class="backup-row">
       <span>${escapeHtml(b.name)}${b.reason ? ` <span class="muted">(${escapeHtml(b.reason)})</span>` : ''}</span>
       <span>
         <a class="btnlike" href="${base}api/backups/${encodeURIComponent(b.name)}/download">Download</a>
-        <button data-restore="${escapeHtml(b.name)}">Restore</button>
+        <button type="button" data-restore="${escapeHtml(b.name)}">Restore</button>
       </span>
     </div>`).join('') : '<p class="muted">No backups yet.</p>';
   for (const btn of document.querySelectorAll('[data-restore]')) {
@@ -232,18 +376,31 @@ async function loadBackups() {
       if (!confirm('Restore this backup? The current session will be replaced and the service needs a restart to use it.')) return;
       const r = await api('backups/' + encodeURIComponent(btn.dataset.restore) + '/restore', { method: 'POST' });
       const j = await r.json().catch(() => ({}));
-      alert(j.ok ? 'Restored. Restart the service to apply.' : (j.error || 'Restore failed'));
+      announce(j.ok ? 'Backup restored. Restart the service to apply.' : (j.error || 'Restore failed'));
+      if (j.ok) alert('Restored. Restart the service to apply.');
     });
   }
 }
-$('btn-backups').addEventListener('click', () => { $('backupmodal').hidden = false; loadBackups(); });
-$('btn-close-backups').addEventListener('click', () => { $('backupmodal').hidden = true; });
+$('btn-backups').addEventListener('click', () => { $('backupmodal').hidden = false; loadBackups(); $('btn-close-backups').focus(); });
+$('backupmodal').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeBackupModal(); });
+function closeBackupModal() {
+  $('backupmodal').hidden = true;
+  $('btn-backups').focus();
+}
+$('btn-close-backups').addEventListener('click', closeBackupModal);
 $('btn-new-backup').addEventListener('click', async () => { await api('backups', { method: 'POST' }); loadBackups(); });
+document.addEventListener('keydown', (e) => {
+  const modal = $('backupmodal');
+  if (!modal || modal.hidden) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeBackupModal(); }
+  else if (e.key === 'Tab') trapFocus(e, modal);
+});
 
 // ---- live events ----
+let lastStatuses = [];
 socket.on('status', renderStatus);
 socket.on('chats', (chats) => { allChats = chats; renderChats(); loadContacts(); });
-socket.on('statuses', (groups) => renderStatuses(groups));
+socket.on('statuses', (groups) => { lastStatuses = groups; renderStatuses(groups); });
 socket.on('message', ({ jid, update }) => {
   if (jid === currentJid) refreshMessages();
   else if (!update) { api('chats').then(r => r.json()).then(cs => { allChats = cs; renderChats(); }).catch(() => {}); }
@@ -257,4 +414,4 @@ socket.on('message', ({ jid, update }) => {
   loadMe();
   loadContacts();
 })();
-setInterval(() => { if (!$('qrbox').hidden) refreshQr(); }, 20000);
+setInterval(() => { if ($('qrbox') && !$('qrbox').hidden) refreshQr(); }, 20000);

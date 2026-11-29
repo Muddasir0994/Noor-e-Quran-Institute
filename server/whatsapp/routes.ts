@@ -94,7 +94,8 @@ whatsappRouter.get('/api/statuses', (req: Request, res: Response) => res.json(wa
 whatsappRouter.get('/api/avatar', async (req: Request, res: Response) => {
   const jid = String(req.query.jid || '');
   if (!jid) return res.status(400).json({ error: 'jid required' });
-  const url = await wa.getAvatarUrl(jid);
+  const size = req.query.size === 'large' ? 'image' : 'preview';
+  const url = await wa.getAvatarUrl(jid, size);
   if (!url) return res.status(404).json({ error: 'no picture' });
   try {
     const up = await fetch(url);
@@ -104,6 +105,29 @@ whatsappRouter.get('/api/avatar', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.send(buf);
   } catch { res.status(502).json({ error: 'fetch failed' }); }
+});
+// Stored image bytes for one message (or one image status, via the pseudo key
+// `status:<senderJid>`). Private to the panel: nobody outside the session can
+// pull pictures out of the message store.
+whatsappRouter.get('/api/media', async (req: Request, res: Response) => {
+  const jid = String(req.query.jid || '');
+  const id = String(req.query.id || '');
+  if (!jid || !id) return res.status(400).json({ error: 'jid and id are required' });
+  try {
+    const buf = await wa.getMedia(jid, id);
+    if (!buf) return res.status(404).json({ error: 'media not found' });
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Content-Length', String(buf.length));
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.send(buf);
+  } catch { res.status(500).json({ error: 'media read failed' }); }
+});
+// Contact / group profile, like clicking the header in WhatsApp Web.
+whatsappRouter.get('/api/profile', async (req: Request, res: Response) => {
+  const jid = String(req.query.jid || '');
+  if (!jid) return res.status(400).json({ error: 'jid required' });
+  try { res.json(await wa.getProfile(jid)); }
+  catch (e: any) { res.status(500).json({ error: e.message || 'profile failed' }); }
 });
 whatsappRouter.get('/api/messages/:jid', (req: Request, res: Response) => res.json(wa.getMessages(req.params.jid)));
 whatsappRouter.post('/api/send', async (req: Request, res: Response) => {

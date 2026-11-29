@@ -161,3 +161,71 @@ button.danger:hover { background: rgba(241, 91, 108, .12); }
   .bubble { max-width: 84%; }
   #messages { padding: 14px 4% 6px; }
 }
+
+/* ---------- accessibility + profile view additions ---------- */
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; border-radius: 6px; }
+.chat:focus-visible { outline-offset: -2px; }
+
+/* chat rows are real buttons: keyboard and screen readers get them for free */
+.chat {
+  width: 100%; background: transparent; border-radius: 0; border: 0;
+  color: inherit; font: inherit; font-size: 14.5px; text-align: left; cursor: pointer;
+}
+.chat-body { display: block; }
+.chat:last-child .chat-body { border-bottom: none; }
+
+/* chat header opens the profile */
+.profile-open {
+  display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0;
+  background: transparent; padding: 4px 6px; border-radius: 10px; text-align: left;
+}
+.profile-open:hover { background: rgba(255, 255, 255, .06); }
+#chatname { font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* image bubbles */
+.bubble.has-media { padding: 4px 4px 5px; overflow: hidden; }
+.bubble-img {
+  display: block; width: 100%; max-width: 320px; max-height: 340px;
+  object-fit: cover; border-radius: 6px; background: var(--input);
+}
+.bubble.has-media .txt { display: block; padding: 6px 46px 2px 6px; }
+.bubble.has-media.them .txt:empty { display: none; }
+.bubble.has-media .btime {
+  position: absolute; right: 10px; bottom: 7px; margin: 0; padding: 1px 6px;
+  border-radius: 10px; background: rgba(11, 20, 26, .6);
+}
+
+/* status preview thumbnail sits over the contact avatar */
+.avatar img.status-thumb { border: 2px solid var(--accent); box-sizing: border-box; border-radius: 50%; }
+.status-row { align-items: center; }
+
+/* profile drawer */
+#profilepanel {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 30;
+  display: flex; justify-content: flex-end;
+}
+.profile-card {
+  width: min(400px, 100%); height: 100%; background: var(--header);
+  display: flex; flex-direction: column; box-shadow: -8px 0 32px rgba(0, 0, 0, .45);
+  animation: profile-in .24s ease-out;
+}
+.profile-head { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--divider); }
+.profile-title { margin: 0; font-size: 17px; font-weight: 500; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.icon-btn { background: transparent; width: 44px; height: 44px; padding: 0; border-radius: 50%; font-size: 24px; line-height: 1; flex: 0 0 auto; }
+.tab { min-height: 44px; }
+.profile-body { padding: 24px 22px; overflow-y: auto; }
+.profile-photo { display: flex; justify-content: center; margin-bottom: 18px; }
+.profile-avatar { width: 168px; height: 168px; font-size: 58px; }
+.profile-kind { margin: 0 0 4px; text-transform: uppercase; letter-spacing: .06em; font-size: 11.5px; }
+.profile-body #profile-sub { margin: 0 0 22px; font-size: 15px; color: var(--text); }
+.profile-body h3 { margin: 0 0 6px; font-size: 13px; font-weight: 500; color: var(--muted); }
+#profile-about { margin: 0; font-size: 14.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+@keyframes profile-in { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
