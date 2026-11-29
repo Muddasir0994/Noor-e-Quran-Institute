@@ -23,7 +23,7 @@
       <p>Scan with your WhatsApp: <b>Linked devices &gt; Link a device</b></p>
       <img id="qrimg" alt="QR code">
     </div>
-    <input id="search" type="search" placeholder="Search chats">
+    <div class="search-wrap"><input id="search" type="search" placeholder="Search chats"></div>
     <div id="chatlist"></div>
     <footer class="side-foot">
       <button id="btn-wa-logout" class="danger" hidden>Disconnect WhatsApp</button>
@@ -33,11 +33,11 @@
   <main id="main">
     <div id="empty" class="empty">Select a chat from the left.</div>
     <div id="chatview" hidden>
-      <header class="chat-head"><span id="chatname"></span></header>
+      <header class="chat-head"><button id="btn-back" title="Back">&#8249;</button><span id="chatavatar" class="avatar"></span><span id="chatname"></span></header>
       <div id="messages"></div>
       <form id="composer">
         <input id="msginput" type="text" placeholder="Type a message" autocomplete="off">
-        <button type="submit">Send</button>
+        <button type="submit" title="Send"><svg viewBox="0 0 24 24"><path d="M3.4 20.4l17.8-7.5c.8-.35.8-1.45 0-1.8L3.4 3.6c-.66-.29-1.4.2-1.4.91L2 9.12c0 .5.37.93.87.99L17 12 2.87 13.88c-.5.07-.87.5-.87 1L2 19.5c0 .7.73 1.2 1.4.9z"/></svg></button>
       </form>
     </div>
   </main>

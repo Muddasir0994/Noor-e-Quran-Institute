@@ -3,14 +3,18 @@
 // data/whatsapp/auth (snapshotted by ./backup). Chats and messages are kept
 // in a small JSON store so the panel survives restarts.
 import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import pino from 'pino';
 import {
   makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  BufferJSON,
 } from '@whiskeysockets/baileys';
-import { AUTH_DIR, MSG_FILE, WA_DATA_DIR, makeBackup, backupSoon } from './backup';
+import { AUTH_DIR, makeBackup, backupSoon, registerStateProvider, getStateProvider } from './backup';
+import { isSupabaseConfigured, kvGet, kvSet, kvDelete, kvList } from './store';
 
 const MAX_PER_CHAT = 300;
 
@@ -41,11 +45,13 @@ export function getQr(): string | null { return currentQr; }
 let chats = new Map<string, ChatItem>();
 let messages = new Map<string, MsgItem[]>();
 
-function loadStore(): void {
+async function loadStore(): Promise<void> {
   try {
-    const raw = JSON.parse(fs.readFileSync(MSG_FILE, 'utf8'));
-    chats = new Map((raw.chats || []).map((c: ChatItem) => [c.id, c]));
-    messages = new Map(Object.entries(raw.messages || {}));
+    const raw = await getStateProvider().readStore();
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    chats = new Map((parsed.chats || []).map((c: ChatItem) => [c.id, c]));
+    messages = new Map(Object.entries(parsed.messages || {}));
   } catch { /* first run */ }
 }
 let saveTimer: NodeJS.Timeout | null = null;
@@ -53,10 +59,8 @@ function saveStore(): void {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    try {
-      fs.mkdirSync(WA_DATA_DIR, { recursive: true });
-      fs.writeFileSync(MSG_FILE, JSON.stringify({ chats: [...chats.values()], messages: Object.fromEntries(messages) }));
-    } catch (e: any) { console.error('[whatsapp] store save failed:', e.message); }
+    const content = JSON.stringify({ chats: [...chats.values()], messages: Object.fromEntries(messages) });
+    getStateProvider().writeStore(content).catch((e: any) => console.error('[whatsapp] store save failed:', e.message));
   }, 800);
   saveTimer.unref();
 }
@@ -128,11 +132,105 @@ export function getMessages(jid: string): MsgItem[] {
   return messages.get(jid) || [];
 }
 
+// ---------- Supabase-backed auth state ----------
+// Mirrors Baileys' file auth state, but every "file" (creds.json, session
+// keys, ...) is one row in wa_panel_store under 'auth:file:<name>', holding
+// the BufferJSON-serialized string. An in-memory cache warmed at connect
+// keeps per-message key lookups off the network.
+const fixName = (s: string): string => s.replace(/\//g, '__').replace(/:/g, '-');
+const keyFile = (type: string, id: string): string => `${fixName(`${type}-${id}`)}.json`;
+
+async function useSupabaseAuthState(): Promise<{ state: any; saveCreds: () => Promise<void> }> {
+  const cache = new Map<string, string>();
+  for (const row of await kvList('auth:file:')) {
+    cache.set(row.key.slice('auth:file:'.length), row.value);
+  }
+  const readData = (file: string): any => {
+    const raw = cache.get(file);
+    return raw ? JSON.parse(raw, BufferJSON.reviver) : null;
+  };
+  const writeData = async (file: string, data: any): Promise<void> => {
+    const raw = JSON.stringify(data, BufferJSON.replacer);
+    cache.set(file, raw);
+    await kvSet(`auth:file:${file}`, raw);
+  };
+  const removeData = async (file: string): Promise<void> => {
+    cache.delete(file);
+    await kvDelete(`auth:file:${file}`);
+  };
+  let creds = readData('creds.json');
+  if (!creds) {
+    // No saved session yet: let Baileys' own file auth state mint a fresh,
+    // correctly-shaped creds object once, then keep it in Supabase.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-creds-'));
+    try {
+      const tmp = await useMultiFileAuthState(tmpDir);
+      creds = tmp.state.creds;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async (type: string, ids: string[]) => {
+          const data: Record<string, any> = {};
+          for (const id of ids) {
+            const v = readData(keyFile(type, id));
+            if (v) data[id] = v;
+          }
+          return data;
+        },
+        set: async (data: any) => {
+          const tasks: Promise<void>[] = [];
+          for (const type of Object.keys(data || {})) {
+            for (const id of Object.keys(data[type] || {})) {
+              const value = data[type][id];
+              tasks.push(value ? writeData(keyFile(type, id), value) : removeData(keyFile(type, id)));
+            }
+          }
+          await Promise.all(tasks);
+        },
+      },
+    },
+    saveCreds: () => writeData('creds.json', creds),
+  };
+}
+
+function registerSupabaseProvider(): void {
+  registerStateProvider({
+    async snapshotAuth() {
+      const out: Record<string, string> = {};
+      for (const row of await kvList('auth:file:')) out[row.key.slice('auth:file:'.length)] = row.value;
+      return out;
+    },
+    async restoreAuth(files) {
+      for (const row of await kvList('auth:file:')) await kvDelete(row.key);
+      for (const [name, content] of Object.entries(files)) await kvSet(`auth:file:${name}`, content);
+    },
+    async readStore() {
+      const v = await kvGet('store:messages');
+      return v == null ? null : JSON.stringify(v);
+    },
+    async writeStore(content) {
+      if (content == null) await kvDelete('store:messages');
+      else await kvSet('store:messages', JSON.parse(content));
+    },
+  });
+}
+
 // ---------- connection ----------
 async function connect(): Promise<void> {
   setState({ status: 'connecting' });
-  fs.mkdirSync(AUTH_DIR, { recursive: true });
-  const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  let authState: any;
+  let saveCreds: () => Promise<void>;
+  if (isSupabaseConfigured()) {
+    ({ state: authState, saveCreds } = await useSupabaseAuthState());
+  } else {
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    ({ state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR));
+  }
   let version: any = undefined;
   try {
     const latest: any = await Promise.race([
@@ -159,7 +257,7 @@ async function connect(): Promise<void> {
     if (connection === 'open') {
       currentQr = null;
       setState({ status: 'connected', me: sock.user ? String(sock.user.id).split(':')[0] : null, lastError: null });
-      try { makeBackup('connected'); } catch { /* ignore */ }
+      makeBackup('connected').catch(() => { /* ignore */ });
     }
     if (connection === 'connecting') setState({ status: 'connecting' });
     if (connection === 'close') {
@@ -196,15 +294,23 @@ export async function sendText(jid: string, text: string): Promise<void> {
 
 export async function logout(): Promise<void> {
   try { if (sock) await sock.logout(); } catch { /* ignore */ }
-  fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+  try { await getStateProvider().restoreAuth({}); } catch { /* ignore */ }
   currentQr = null;
   setState({ status: 'logged_out', me: null });
   setTimeout(() => { connect().catch(() => { /* ignore */ }); }, 1000);
 }
 
 export function startWhatsApp(): void {
-  loadStore();
-  connect().catch(e => {
+  (async () => {
+    if (isSupabaseConfigured()) {
+      registerSupabaseProvider();
+      console.log('[whatsapp] Storage: Supabase (session + messages + backups persist across restarts)');
+    } else {
+      console.log('[whatsapp] Storage: local files (set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for persistent storage)');
+    }
+    await loadStore();
+    await connect();
+  })().catch(e => {
     console.error('[whatsapp] connect failed:', e.message);
     setState({ status: 'error', lastError: e.message });
   });

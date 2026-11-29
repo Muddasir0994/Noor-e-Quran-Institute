@@ -43,13 +43,20 @@ async function refreshQr() {
   } catch (_) {}
 }
 
+const AV_COLORS = ['#00a884', '#027eb5', '#ff7a59', '#8e6cc8', '#e91e63', '#009688', '#5c6bc0', '#795548', '#607d8b', '#f06292'];
+function avatarColor(name) { let h = 0; for (const ch of String(name || '?')) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return AV_COLORS[h % AV_COLORS.length]; }
+function initials(name) { const p = String(name || '?').trim().split(/\s+/); return (p[0] ? p[0][0] : '?') + (p.length > 1 ? p[p.length - 1][0] : ''); }
+
 function renderChats() {
   const q = $('search').value.trim().toLowerCase();
   const list = allChats.filter(c => !q || (c.name || '').toLowerCase().includes(q) || c.id.includes(q));
   $('chatlist').innerHTML = list.map(c => `
     <div class="chat ${c.id === currentJid ? 'active' : ''}" data-jid="${encodeURIComponent(c.id)}">
-      <div class="chat-top"><span class="chat-name">${escapeHtml(c.name || c.id)}</span><span class="chat-time">${fmtTime(c.lastTime)}</span></div>
-      <div class="chat-sub"><span class="chat-last">${escapeHtml(c.lastText || '')}</span>${c.unreadCount ? `<span class="badge">${c.unreadCount}</span>` : ''}</div>
+      <div class="avatar" style="background:${avatarColor(c.name || c.id)}">${escapeHtml(initials(c.name || c.id))}</div>
+      <div class="chat-body">
+        <div class="chat-top"><span class="chat-name">${escapeHtml(c.name || c.id)}</span><span class="chat-time ${c.unreadCount ? 'unread' : ''}">${fmtTime(c.lastTime)}</span></div>
+        <div class="chat-sub"><span class="chat-last">${escapeHtml(c.lastText || '')}</span>${c.unreadCount ? `<span class="badge">${c.unreadCount}</span>` : ''}</div>
+      </div>
     </div>`).join('');
   for (const el of document.querySelectorAll('.chat')) {
     el.addEventListener('click', () => openChat(decodeURIComponent(el.dataset.jid)));
@@ -63,7 +70,12 @@ function escapeHtml(s) {
 async function openChat(jid) {
   currentJid = jid;
   const chat = allChats.find(c => c.id === jid);
-  $('chatname').textContent = chat ? (chat.name || jid) : jid;
+  const label = chat ? (chat.name || jid) : jid;
+  $('chatname').textContent = label;
+  const av = $('chatavatar');
+  av.textContent = initials(label);
+  av.style.background = avatarColor(label);
+  document.body.classList.add('in-chat');
   $('empty').hidden = true;
   $('chatview').hidden = false;
   const r = await api('messages/' + encodeURIComponent(jid));
@@ -74,8 +86,9 @@ async function openChat(jid) {
 }
 
 function bubble(m) {
-  return `<div class="bubble ${m.fromMe ? 'me' : 'them'}"><div>${escapeHtml(m.text)}</div><div class="btime">${fmtTime(m.ts)}</div></div>`;
+  return `<div class="bubble ${m.fromMe ? 'me' : 'them'}"><span class="txt">${escapeHtml(m.text)}</span><span class="btime">${fmtTime(m.ts)}${m.fromMe ? '<span class="ticks">&#10003;&#10003;</span>' : ''}</span></div>`;
 }
+$('btn-back').addEventListener('click', () => { document.body.classList.remove('in-chat'); });
 function scrollBottom() { const el = $('messages'); el.scrollTop = el.scrollHeight; }
 
 $('composer').addEventListener('submit', async (e) => {

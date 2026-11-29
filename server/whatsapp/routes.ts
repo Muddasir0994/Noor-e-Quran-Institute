@@ -3,7 +3,6 @@
 // separate from the site admin login. If the env var is not set, the panel
 // stays disabled and only shows a "not configured" notice.
 import path from 'path';
-import fs from 'fs';
 import crypto from 'crypto';
 import express, { Router, Request, Response, NextFunction } from 'express';
 import { Server as SocketIOServer } from 'socket.io';
@@ -11,7 +10,7 @@ import type { Server as HttpServer } from 'http';
 import QRCode from 'qrcode';
 import archiver from 'archiver';
 import * as wa from './wa';
-import { BACKUP_DIR, listBackups, makeBackup, restoreBackup, startAutoBackup } from './backup';
+import { listBackups, makeBackup, restoreBackup, getBackup, startAutoBackup } from './backup';
 
 const PUBLIC_DIR = path.join(process.cwd(), 'server', 'whatsapp', 'public');
 const PASSWORD = process.env.WHATSAPP_PANEL_PASSWORD || '';
@@ -101,25 +100,27 @@ whatsappRouter.post('/api/send', async (req: Request, res: Response) => {
 whatsappRouter.post('/api/wa-logout', async (req: Request, res: Response) => { await wa.logout(); res.json({ ok: true }); });
 
 // ---- backups ----
-whatsappRouter.get('/api/backups', (req: Request, res: Response) => res.json(listBackups()));
-whatsappRouter.post('/api/backups', (req: Request, res: Response) => {
-  const name = makeBackup('manual');
+whatsappRouter.get('/api/backups', async (req: Request, res: Response) => res.json(await listBackups()));
+whatsappRouter.post('/api/backups', async (req: Request, res: Response) => {
+  const name = await makeBackup('manual');
   res.json({ ok: !!name, name });
 });
-whatsappRouter.get('/api/backups/:name/download', (req: Request, res: Response) => {
-  const dir = path.join(BACKUP_DIR, path.basename(req.params.name));
-  if (!fs.existsSync(dir)) return res.status(404).json({ error: 'backup not found' });
+whatsappRouter.get('/api/backups/:name/download', async (req: Request, res: Response) => {
+  const rec = await getBackup(req.params.name);
+  if (!rec) return res.status(404).json({ error: 'backup not found' });
   res.setHeader('Content-Type', 'application/zip');
   res.setHeader('Content-Disposition', `attachment; filename="whatsapp-panel-backup-${req.params.name}.zip"`);
   const zip = archiver('zip', { zlib: { level: 9 } });
   zip.on('error', () => res.end());
   zip.pipe(res);
-  zip.directory(dir, false);
+  for (const [file, content] of Object.entries(rec.auth)) zip.append(content, { name: `auth/${file}` });
+  if (rec.messages != null) zip.append(rec.messages, { name: 'messages.json' });
+  zip.append(JSON.stringify({ createdAt: rec.createdAt, reason: rec.reason }, null, 2), { name: 'meta.json' });
   zip.finalize();
 });
-whatsappRouter.post('/api/backups/:name/restore', (req: Request, res: Response) => {
+whatsappRouter.post('/api/backups/:name/restore', async (req: Request, res: Response) => {
   try {
-    restoreBackup(req.params.name);
+    await restoreBackup(req.params.name);
     res.json({ ok: true, note: 'Session restored. Restart the service for it to take effect.' });
   } catch (e: any) { res.status(400).json({ error: e.message }); }
 });

@@ -1,9 +1,13 @@
-// Backup manager for the WhatsApp panel: rotating snapshots of the WhatsApp
-// session (Baileys auth state) and the message store, so a lost or corrupt
-// session can be rolled back without scanning a QR code again (as long as
-// WhatsApp has not logged the session out server-side).
+// Backup + state storage for the WhatsApp panel.
+//
+// A StateProvider abstracts where the live session and message store live:
+// local files (default) or Supabase (registered by wa.ts when configured).
+// Backups are snapshots of {auth files, message store}; they are written to
+// the local backups folder AND, when Supabase is configured, to the
+// wa_panel_store table, so they survive hosts with an ephemeral disk.
 import fs from 'fs';
 import path from 'path';
+import { isSupabaseConfigured, kvGet, kvSet, kvDelete, kvList } from './store';
 
 export const WA_DATA_DIR = process.env.WA_DATA_DIR || path.join(process.cwd(), 'data', 'whatsapp');
 export const AUTH_DIR = path.join(WA_DATA_DIR, 'auth');
@@ -11,65 +15,139 @@ export const MSG_FILE = path.join(WA_DATA_DIR, 'messages.json');
 export const BACKUP_DIR = path.join(WA_DATA_DIR, 'backups');
 const KEEP = 10; // keep the last 10 snapshots
 
-function copyDir(src: string, dst: string): void {
-  if (!fs.existsSync(src)) return;
-  fs.mkdirSync(dst, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    const s = path.join(src, entry.name);
-    const d = path.join(dst, entry.name);
-    if (entry.isDirectory()) copyDir(s, d);
-    else fs.copyFileSync(s, d);
-  }
+export interface StateProvider {
+  snapshotAuth(): Promise<Record<string, string>>;
+  restoreAuth(files: Record<string, string>): Promise<void>;
+  readStore(): Promise<string | null>;
+  writeStore(content: string | null): Promise<void>;
 }
+
+const fileProvider: StateProvider = {
+  async snapshotAuth() {
+    const out: Record<string, string> = {};
+    if (fs.existsSync(AUTH_DIR)) {
+      for (const name of fs.readdirSync(AUTH_DIR)) {
+        const p = path.join(AUTH_DIR, name);
+        if (fs.statSync(p).isFile()) out[name] = fs.readFileSync(p, 'utf8');
+      }
+    }
+    return out;
+  },
+  async restoreAuth(files) {
+    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    for (const [name, content] of Object.entries(files)) {
+      fs.writeFileSync(path.join(AUTH_DIR, path.basename(name)), content);
+    }
+  },
+  async readStore() {
+    try { return fs.readFileSync(MSG_FILE, 'utf8'); } catch { return null; }
+  },
+  async writeStore(content) {
+    fs.mkdirSync(WA_DATA_DIR, { recursive: true });
+    if (content == null) { try { fs.unlinkSync(MSG_FILE); } catch { /* ignore */ } }
+    else fs.writeFileSync(MSG_FILE, content);
+  },
+};
+
+let provider: StateProvider = fileProvider;
+export function registerStateProvider(p: StateProvider): void { provider = p; }
+export function getStateProvider(): StateProvider { return provider; }
+
+// ---------- backups ----------
+export interface BackupInfo { name: string; createdAt: string | null; reason: string | null }
+export interface BackupRecord { createdAt: string; reason: string; auth: Record<string, string>; messages: string | null }
 
 function stamp(): string {
   return new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 }
 
-export interface BackupInfo { name: string; createdAt: string | null; reason: string | null }
-
-export function listBackups(): BackupInfo[] {
-  if (!fs.existsSync(BACKUP_DIR)) return [];
-  return fs.readdirSync(BACKUP_DIR, { withFileTypes: true })
-    .filter(e => e.isDirectory())
-    .map(e => {
-      let meta: any = {};
-      try { meta = JSON.parse(fs.readFileSync(path.join(BACKUP_DIR, e.name, 'meta.json'), 'utf8')); } catch { /* ignore */ }
-      return { name: e.name, createdAt: meta.createdAt || null, reason: meta.reason || null };
-    })
-    .sort((a, b) => (a.name < b.name ? 1 : -1));
-}
-
-function prune(): void {
-  for (const old of listBackups().slice(KEEP)) {
-    fs.rmSync(path.join(BACKUP_DIR, old.name), { recursive: true, force: true });
-  }
-}
-
-export function makeBackup(reason: string = 'manual'): string | null {
-  if (!fs.existsSync(AUTH_DIR) && !fs.existsSync(MSG_FILE)) return null;
-  const name = `${stamp()}_${reason}`;
+function writeDiskBackup(name: string, rec: BackupRecord): void {
   const dir = path.join(BACKUP_DIR, name);
-  fs.mkdirSync(dir, { recursive: true });
-  copyDir(AUTH_DIR, path.join(dir, 'auth'));
-  if (fs.existsSync(MSG_FILE)) fs.copyFileSync(MSG_FILE, path.join(dir, 'messages.json'));
-  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ createdAt: new Date().toISOString(), reason }, null, 2));
-  prune();
+  fs.mkdirSync(path.join(dir, 'auth'), { recursive: true });
+  for (const [file, content] of Object.entries(rec.auth)) {
+    fs.writeFileSync(path.join(dir, 'auth', path.basename(file)), content);
+  }
+  if (rec.messages != null) fs.writeFileSync(path.join(dir, 'messages.json'), rec.messages);
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ createdAt: rec.createdAt, reason: rec.reason }, null, 2));
+}
+
+function readDiskBackup(name: string): BackupRecord | null {
+  const dir = path.join(BACKUP_DIR, path.basename(name));
+  if (!fs.existsSync(dir)) return null;
+  const auth: Record<string, string> = {};
+  const authDir = path.join(dir, 'auth');
+  if (fs.existsSync(authDir)) {
+    for (const f of fs.readdirSync(authDir)) auth[f] = fs.readFileSync(path.join(authDir, f), 'utf8');
+  }
+  let meta: any = {};
+  try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch { /* ignore */ }
+  let messages: string | null = null;
+  try { messages = fs.readFileSync(path.join(dir, 'messages.json'), 'utf8'); } catch { /* ignore */ }
+  return { createdAt: meta.createdAt || '', reason: meta.reason || '', auth, messages };
+}
+
+export async function makeBackup(reason: string = 'manual'): Promise<string | null> {
+  const auth = await provider.snapshotAuth();
+  const messages = await provider.readStore();
+  if (!Object.keys(auth).length && messages == null) return null;
+  const name = `${stamp()}_${reason}`;
+  const rec: BackupRecord = { createdAt: new Date().toISOString(), reason, auth, messages };
+  try { writeDiskBackup(name, rec); } catch (e: any) { console.error('[whatsapp] disk backup failed:', e.message); }
+  if (isSupabaseConfigured()) {
+    try { await kvSet(`backup:${name}`, rec); } catch (e: any) { console.error('[whatsapp] supabase backup failed:', e.message); }
+  }
+  await prune();
   return name;
 }
 
-// Restore replaces the live auth + messages with a snapshot.
-// The WhatsApp connection must be restarted afterwards to use it.
-export function restoreBackup(name: string): void {
-  const dir = path.join(BACKUP_DIR, path.basename(name));
-  if (!fs.existsSync(dir)) throw new Error('backup not found');
-  const authSrc = path.join(dir, 'auth');
-  if (fs.existsSync(authSrc)) {
-    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-    copyDir(authSrc, AUTH_DIR);
+export async function listBackups(): Promise<BackupInfo[]> {
+  const byName = new Map<string, BackupInfo>();
+  if (fs.existsSync(BACKUP_DIR)) {
+    for (const e of fs.readdirSync(BACKUP_DIR, { withFileTypes: true })) {
+      if (!e.isDirectory()) continue;
+      let meta: any = {};
+      try { meta = JSON.parse(fs.readFileSync(path.join(BACKUP_DIR, e.name, 'meta.json'), 'utf8')); } catch { /* ignore */ }
+      byName.set(e.name, { name: e.name, createdAt: meta.createdAt || null, reason: meta.reason || null });
+    }
   }
-  const msgSrc = path.join(dir, 'messages.json');
-  if (fs.existsSync(msgSrc)) fs.copyFileSync(msgSrc, MSG_FILE);
+  if (isSupabaseConfigured()) {
+    try {
+      for (const row of await kvList('backup:')) {
+        const name = row.key.slice('backup:'.length);
+        const v: any = row.value || {};
+        if (!byName.has(name)) byName.set(name, { name, createdAt: v.createdAt || null, reason: v.reason || null });
+      }
+    } catch (e: any) { console.error('[whatsapp] supabase backup list failed:', e.message); }
+  }
+  return [...byName.values()].sort((a, b) => (a.name < b.name ? 1 : -1));
+}
+
+export async function getBackup(name: string): Promise<BackupRecord | null> {
+  if (isSupabaseConfigured()) {
+    try {
+      const rec = await kvGet(`backup:${path.basename(name)}`);
+      if (rec) return rec as BackupRecord;
+    } catch { /* fall through to disk */ }
+  }
+  return readDiskBackup(name);
+}
+
+async function prune(): Promise<void> {
+  const all = await listBackups();
+  for (const old of all.slice(KEEP)) {
+    fs.rmSync(path.join(BACKUP_DIR, old.name), { recursive: true, force: true });
+    if (isSupabaseConfigured()) { try { await kvDelete(`backup:${old.name}`); } catch { /* ignore */ } }
+  }
+}
+
+// Restore replaces the live auth + message store with a snapshot.
+// The WhatsApp connection must be restarted afterwards to use it.
+export async function restoreBackup(name: string): Promise<void> {
+  const rec = await getBackup(name);
+  if (!rec) throw new Error('backup not found');
+  await provider.restoreAuth(rec.auth);
+  await provider.writeStore(rec.messages);
 }
 
 let credsTimer: NodeJS.Timeout | null = null;
@@ -78,14 +156,14 @@ export function backupSoon(): void {
   if (credsTimer) return;
   credsTimer = setTimeout(() => {
     credsTimer = null;
-    try { makeBackup('creds'); } catch (e: any) { console.error('[whatsapp] creds backup failed:', e.message); }
+    makeBackup('creds').catch(e => console.error('[whatsapp] creds backup failed:', e.message));
   }, 30 * 1000);
   credsTimer.unref();
 }
 
 export function startAutoBackup(): void {
   const timer = setInterval(() => {
-    try { makeBackup('auto'); } catch (e: any) { console.error('[whatsapp] auto backup failed:', e.message); }
+    makeBackup('auto').catch(e => console.error('[whatsapp] auto backup failed:', e.message));
   }, 6 * 60 * 60 * 1000);
   timer.unref();
 }
