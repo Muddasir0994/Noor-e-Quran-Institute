@@ -70,6 +70,11 @@ whatsappRouter.get('/logout-panel', (req: Request, res: Response) => {
   res.redirect('/whatsapp/login');
 });
 
+// Keep a client-supplied filename safe for a Content-Disposition header.
+function sanitizeName(raw: string): string {
+  return raw.replace(/[\r\n\t]/g, ' ').replace(/[/\\]/g, '_').trim().slice(0, 180) || 'file';
+}
+
 function guard(req: Request, res: Response, next: NextFunction): void {
   if (!authed(req)) {
     if (req.path.startsWith('/api/')) { res.status(401).json({ error: 'not logged in' }); return; }
@@ -106,20 +111,28 @@ whatsappRouter.get('/api/avatar', async (req: Request, res: Response) => {
     res.send(buf);
   } catch { res.status(502).json({ error: 'fetch failed' }); }
 });
-// Stored image bytes for one message (or one image status, via the pseudo key
+// Stored media bytes for one message (or one image status, via the pseudo key
 // `status:<senderJid>`). Private to the panel: nobody outside the session can
-// pull pictures out of the message store.
+// pull pictures out of the message store. The stored MIME type is served back
+// so images, video and audio play inline; `?download=1` turns the response
+// into an attachment for documents.
 whatsappRouter.get('/api/media', async (req: Request, res: Response) => {
   const jid = String(req.query.jid || '');
   const id = String(req.query.id || '');
   if (!jid || !id) return res.status(400).json({ error: 'jid and id are required' });
   try {
-    const buf = await wa.getMedia(jid, id);
-    if (!buf) return res.status(404).json({ error: 'media not found' });
-    res.setHeader('Content-Type', 'image/jpeg');
-    res.setHeader('Content-Length', String(buf.length));
+    const media = await wa.getMedia(jid, id);
+    if (!media) return res.status(404).json({ error: 'media not found' });
+    const name = sanitizeName(String(req.query.name || media.name || 'file'));
+    res.setHeader('Content-Type', media.mime);
+    res.setHeader('Content-Length', String(media.data.length));
     res.setHeader('Cache-Control', 'private, max-age=86400');
-    res.send(buf);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (String(req.query.download || '') === '1') {
+      const ascii = name.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_') || 'file';
+      res.setHeader('Content-Disposition', `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`);
+    }
+    res.send(media.data);
   } catch { res.status(500).json({ error: 'media read failed' }); }
 });
 // Contact / group profile, like clicking the header in WhatsApp Web.
@@ -132,9 +145,76 @@ whatsappRouter.get('/api/profile', async (req: Request, res: Response) => {
 whatsappRouter.get('/api/messages/:jid', (req: Request, res: Response) => res.json(wa.getMessages(req.params.jid)));
 whatsappRouter.post('/api/send', async (req: Request, res: Response) => {
   try {
-    const { jid, text } = req.body || {};
+    const { jid, text, quotedId, quotedText, quotedSender, quotedFromMe } = req.body || {};
     if (!jid || !text) return res.status(400).json({ error: 'jid and text are required' });
-    await wa.sendText(jid, String(text).slice(0, 4000));
+    const quote = quotedId
+      ? {
+        id: String(quotedId),
+        text: quotedText ? String(quotedText).slice(0, 500) : undefined,
+        sender: quotedSender ? String(quotedSender).slice(0, 120) : undefined,
+        fromMe: !!quotedFromMe,
+      }
+      : undefined;
+    await wa.sendText(jid, String(text).slice(0, 4000), quote);
+    res.json({ ok: true });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+// Upload one media file (base64 JSON, up to 16 MB decoded) and send it.
+const MEDIA_KINDS = ['image', 'video', 'document', 'audio', 'voice'];
+const BASE64_RE = /^[A-Za-z0-9+/\s]*={0,2}$/;
+whatsappRouter.post('/api/send-media', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const jid = String(body.jid || '');
+    const kind = String(body.kind || '');
+    const b64 = String(body.dataBase64 || '');
+    if (!jid) return res.status(400).json({ error: 'jid is required' });
+    if (!MEDIA_KINDS.includes(kind)) return res.status(400).json({ error: 'kind must be image, video, document, audio or voice' });
+    if (!b64) return res.status(400).json({ error: 'dataBase64 is required' });
+    if (!BASE64_RE.test(b64)) return res.status(400).json({ error: 'dataBase64 is not valid base64' });
+    const data = Buffer.from(b64, 'base64');
+    if (!data.length) return res.status(400).json({ error: 'The file is empty.' });
+    if (data.length > wa.MAX_MEDIA_BYTES) return res.status(413).json({ error: 'Files must be 16 MB or smaller.' });
+    await wa.sendMedia(jid, {
+      kind: kind as wa.SendMediaInput['kind'],
+      data,
+      fileName: body.fileName ? String(body.fileName).slice(0, 180) : undefined,
+      caption: body.caption ? String(body.caption).slice(0, 1024) : undefined,
+      mime: body.mime ? String(body.mime).slice(0, 120) : undefined,
+    });
+    res.json({ ok: true });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+// React to a message (empty emoji removes the reaction), like tapping and
+// holding a bubble in WhatsApp.
+whatsappRouter.post('/api/react', async (req: Request, res: Response) => {
+  try {
+    const { jid, id, emoji, fromMe } = req.body || {};
+    if (!jid || !id) return res.status(400).json({ error: 'jid and id are required' });
+    await wa.sendReaction(String(jid), String(id), String(emoji || ''), !!fromMe);
+    res.json({ ok: true });
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+// Post to the owner's own status (text or image + caption).
+whatsappRouter.post('/api/status', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const text = body.text ? String(body.text).slice(0, 700) : '';
+    const caption = body.caption ? String(body.caption).slice(0, 300) : '';
+    let data: Buffer | undefined;
+    let mime = '';
+    if (body.dataBase64) {
+      const b64 = String(body.dataBase64);
+      if (!BASE64_RE.test(b64)) return res.status(400).json({ error: 'dataBase64 is not valid base64' });
+      data = Buffer.from(b64, 'base64');
+      mime = String(body.mime || 'image/jpeg').slice(0, 120);
+      if (!data.length) return res.status(400).json({ error: 'The image is empty.' });
+      if (data.length > 5 * 1024 * 1024) return res.status(413).json({ error: 'Status images must be 5 MB or smaller.' });
+    }
+    await wa.sendStatus({ text, data, mime, caption });
     res.json({ ok: true });
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });

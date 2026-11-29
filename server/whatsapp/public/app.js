@@ -9,6 +9,10 @@ let currentJid = null;
 let allChats = [];
 let allContacts = [];
 let myJid = null;
+let currentMessages = [];
+let pendingQuote = null;
+let sendBusy = false;
+let statusImage = null;
 
 const socket = io({ path: base + 'socket.io' });
 
@@ -140,31 +144,94 @@ function ticks(m) {
   return '<span class="ticks" aria-label="pending">&#9719;</span>';
 }
 function captionOf(m) {
-  return String((m && m.text) || '').replace(/^\[Photo\]\s*/, '').trim();
+  return String((m && m.text) || '').replace(/^\[(?:Photo|Video)\]\s*/, '').trim();
 }
 function mediaUrl(jid, id) {
   return `${base}api/media?jid=${encodeURIComponent(jid)}&id=${encodeURIComponent(id)}`;
 }
-function bubble(m, jid) {
+function fmtSize(n) {
+  const b = Number(n || 0);
+  if (!b) return '';
+  if (b < 1024) return b + ' B';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(b < 10240 ? 1 : 0) + ' KB';
+  return (b / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+// One renderer per media kind: a photo, a playable video, an inline audio
+// player (voice notes too) or a downloadable document row.
+function mediaHtml(m, jid) {
+  if (!m.media) return '';
+  const url = mediaUrl(jid, m.id);
   const caption = captionOf(m);
-  const hasImg = !!m.media;
-  const img = hasImg
-    ? `<img class="bubble-img" src="${mediaUrl(jid, m.id)}" alt="${escapeHtml(caption || 'Photo')}" loading="lazy" onerror="this.remove()">`
+  const kind = m.mediaKind || 'image';
+  if (kind === 'video') {
+    return `<video class="bubble-video" src="${url}" controls preload="metadata" aria-label="${escapeHtml(caption || 'Video')}"></video>`;
+  }
+  if (kind === 'audio') {
+    const isVoice = /^\[Voice message\]/.test(String(m.text || ''));
+    return `<audio class="bubble-audio" src="${url}" controls preload="metadata" aria-label="${isVoice ? 'Voice message' : 'Audio message'}"></audio>`;
+  }
+  if (kind === 'document') {
+    const name = m.fileName || 'Document';
+    return `<a class="bubble-doc" href="${url}&download=1&name=${encodeURIComponent(name)}" download>
+      <span class="doc-icon" aria-hidden="true">&#128196;</span>
+      <span class="doc-meta"><span class="doc-name">${escapeHtml(name)}</span><span class="doc-size">${fmtSize(m.fileSize)}</span></span>
+    </a>`;
+  }
+  return `<img class="bubble-img" src="${url}" alt="${escapeHtml(caption || 'Photo')}" loading="lazy" onerror="this.remove()">`;
+}
+
+const EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+function reactionsHtml(m) {
+  const map = m.reactions || {};
+  const counts = new Map();
+  for (const emoji of Object.values(map)) counts.set(emoji, (counts.get(emoji) || 0) + 1);
+  if (!counts.size) return '';
+  const chips = [...counts.entries()].map(([emoji, n]) =>
+    `<span class="reaction${map.me === emoji ? ' mine' : ''}" aria-label="${escapeHtml(emoji)} ${n}">${escapeHtml(emoji)}${n > 1 ? `<span class="reaction-count" aria-hidden="true">${n}</span>` : ''}</span>`).join('');
+  return `<div class="reactions">${chips}</div>`;
+}
+
+function bubble(m, jid) {
+  const hasMedia = !!m.media;
+  const media = mediaHtml(m, jid);
+  const shown = hasMedia
+    ? (m.mediaKind === 'document' || m.mediaKind === 'audio' ? '' : captionOf(m))
+    : m.text;
+  const text = shown ? `<span class="txt">${escapeHtml(shown)}</span>` : '';
+  const quoted = m.quotedText
+    ? `<button type="button" class="quoted" data-action="jump" data-target="${escapeHtml(m.quotedId || '')}">
+         <span class="quoted-who">${escapeHtml(m.quotedSender || 'Quoted message')}</span>
+         <span class="quoted-text">${escapeHtml(m.quotedText)}</span>
+       </button>`
     : '';
-  const text = hasImg && !caption ? '' : `<span class="txt">${escapeHtml(hasImg ? caption : m.text)}</span>`;
-  return `<div class="bubble ${m.fromMe ? 'me' : 'them'}${hasImg ? ' has-media' : ''}">${img}${text}<span class="btime">${fmtClock(m.ts)}${ticks(m)}</span></div>`;
+  return `<div class="msg ${m.fromMe ? 'me' : 'them'}" data-mid="${escapeHtml(m.id)}" data-fromme="${m.fromMe ? '1' : '0'}" data-text="${escapeHtml((m.text || '') + ' ' + (m.fileName || ''))}">
+    <div class="bubble ${m.fromMe ? 'me' : 'them'}${hasMedia ? ' has-media' : ''}">${quoted}${media}${text}<span class="btime">${fmtClock(m.ts)}${ticks(m)}</span></div>
+    ${reactionsHtml(m)}
+    <div class="bubble-actions" role="group" aria-label="Message actions">
+      <button type="button" data-action="reply" aria-label="Reply to this message" title="Reply">&#8617;</button>
+      <button type="button" data-action="react" aria-label="React to this message" aria-expanded="false" title="React">&#9786;</button>
+    </div>
+    <div class="emoji-row" role="group" aria-label="Choose a reaction" hidden>
+      ${EMOJIS.map(e => `<button type="button" data-emoji="${e}" aria-label="React with ${e}">${e}</button>`).join('')}
+      <button type="button" class="remove" data-emoji="" aria-label="Remove your reaction">Remove</button>
+    </div>
+  </div>`;
 }
 function renderMessages(msgs) {
+  currentMessages = msgs || [];
   const box = $('messages');
   if (!box) return;
   let html = '';
   let lastDay = '';
-  for (const m of msgs || []) {
+  for (const m of currentMessages) {
     const day = new Date(m.ts).toDateString();
     if (day !== lastDay) { html += `<div class="datechip">${escapeHtml(dayLabel(m.ts))}</div>`; lastDay = day; }
     html += bubble(m, currentJid);
   }
   box.innerHTML = html;
+  applyChatSearch();
 }
 
 async function loadContacts() {
@@ -231,6 +298,8 @@ function setView(v) {
     const el = $(id);
     if (el) el.hidden = name !== v;
   }
+  const statuspost = $('statuspost');
+  if (statuspost) statuspost.hidden = v !== 'updates';
   if (v === 'contacts') loadContacts();
   if (v === 'updates') loadStatuses();
 }
@@ -241,6 +310,9 @@ $('tab-updates').addEventListener('click', () => setView('updates'));
 async function openChat(jid) {
   if (!jid) return;
   currentJid = jid;
+  clearReply();
+  showAttachError('');
+  if ($('chatsearch') && !$('chatsearch').hidden) setChatSearch(false, true);
   const chat = allChats.find(c => c.id === jid);
   const contact = allContacts.find(c => c.id === jid);
   const label = (chat && chat.name) || (contact && contact.name) || numberLabel(jid);
@@ -279,19 +351,340 @@ $('btn-back').addEventListener('click', () => {
 });
 function scrollBottom() { const el = $('messages'); if (el) el.scrollTop = el.scrollHeight; }
 
+// ---- sending: text with optional quote, media uploads, voice notes ----
+function updateReplyBar() {
+  const bar = $('replybar');
+  if (!bar) return;
+  bar.hidden = !pendingQuote;
+  if (!pendingQuote) return;
+  const who = $('reply-who');
+  const body = $('reply-body');
+  if (who) who.textContent = pendingQuote.sender || '';
+  if (body) body.textContent = pendingQuote.text || '';
+}
+function clearReply() { pendingQuote = null; updateReplyBar(); }
+function setReply(m) {
+  const chat = allChats.find(c => c.id === currentJid);
+  pendingQuote = {
+    id: m.id,
+    text: String(m.text || '').slice(0, 300),
+    sender: m.fromMe ? 'You' : ((chat && chat.name) || numberLabel(currentJid)),
+    fromMe: !!m.fromMe,
+  };
+  updateReplyBar();
+  const input = $('msginput');
+  if (input) input.focus();
+}
+function setSending(on, label) {
+  sendBusy = !!on;
+  const composer = $('composer');
+  if (composer) composer.setAttribute('aria-busy', sendBusy ? 'true' : 'false');
+  for (const id of ['btn-send', 'btn-attach', 'btn-mic']) {
+    const el = $(id);
+    if (el) el.disabled = sendBusy || (id === 'btn-mic' && !!recorder);
+  }
+  if (label) announce(label);
+}
+function showAttachError(text) {
+  const el = $('attach-error');
+  if (!el) return;
+  el.textContent = text || '';
+  el.hidden = !text;
+}
+
 $('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
   const input = $('msginput');
   const text = input.value.trim();
-  if (!text || !currentJid) return;
+  if (!text || !currentJid || sendBusy) return;
+  const quote = pendingQuote ? { ...pendingQuote } : null;
   input.value = '';
-  const r = await api('send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jid: currentJid, text }) });
-  if (!r.ok) {
+  clearReply();
+  setSending(true, 'Sending message');
+  try {
+    const body = { jid: currentJid, text };
+    if (quote) {
+      body.quotedId = quote.id;
+      body.quotedText = quote.text;
+      body.quotedSender = quote.sender;
+      body.quotedFromMe = quote.fromMe;
+    }
+    const r = await api('send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
-    announce(j.error || 'Could not send the message. Try again.');
+    if (!r.ok) throw new Error(j.error || 'Could not send the message. Try again.');
+  } catch (err) {
+    announce(err.message);
     input.value = text;
+    if (quote) { pendingQuote = quote; updateReplyBar(); }
+  } finally {
+    setSending(false);
   }
 });
+$('btn-cancel-reply').addEventListener('click', () => { clearReply(); $('msginput').focus(); });
+
+// ---- reactions and reply from a bubble ----
+function closeEmojiRows() {
+  for (const row of document.querySelectorAll('#messages .emoji-row')) row.hidden = true;
+  for (const btn of document.querySelectorAll('#messages [data-action="react"]')) btn.setAttribute('aria-expanded', 'false');
+}
+async function sendReaction(m, emoji) {
+  try {
+    const r = await api('react', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jid: currentJid, id: m.id, emoji, fromMe: m.fromMe }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Could not send the reaction.');
+    announce(emoji ? 'Reaction sent' : 'Reaction removed');
+  } catch (err) { announce(err.message); }
+}
+$('messages').addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  const msgEl = btn.closest('.msg');
+  if (!msgEl) return;
+  const m = currentMessages.find(x => x.id === msgEl.dataset.mid);
+  const action = btn.dataset.action;
+  if (action === 'reply' && m) { setReply(m); return; }
+  if (action === 'react') {
+    const row = msgEl.querySelector('.emoji-row');
+    if (!row) return;
+    const willOpen = row.hidden;
+    closeEmojiRows();
+    if (willOpen) {
+      row.hidden = false;
+      btn.setAttribute('aria-expanded', 'true');
+      const first = row.querySelector('button');
+      if (first) first.focus();
+    }
+    return;
+  }
+  if (btn.closest('.emoji-row') && m) {
+    const emoji = btn.dataset.emoji || '';
+    closeEmojiRows();
+    const reactBtn = msgEl.querySelector('[data-action="react"]');
+    if (reactBtn) reactBtn.focus();
+    sendReaction(m, emoji);
+    return;
+  }
+  if (action === 'jump' && m && m.quotedId) {
+    const target = document.querySelector(`#messages .msg[data-mid="${CSS.escape(m.quotedId)}"]`);
+    if (target) {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      target.classList.add('flash');
+      setTimeout(() => target.classList.remove('flash'), 1400);
+    } else announce('The quoted message is not in this chat any more.');
+  }
+});
+$('messages').addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !document.activeElement.closest) return;
+  const row = document.activeElement.closest('.emoji-row');
+  if (!row) return;
+  const msgEl = row.closest('.msg');
+  closeEmojiRows();
+  const reactBtn = msgEl && msgEl.querySelector('[data-action="react"]');
+  if (reactBtn) reactBtn.focus();
+});
+
+// ---- attachments ----
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result).replace(/^data:[^,]*,/, ''));
+    fr.onerror = () => reject(fr.error || new Error('Could not read the file.'));
+    fr.readAsDataURL(file);
+  });
+}
+function kindForFile(file) {
+  const t = String(file.type || '');
+  if (t.startsWith('image/')) return 'image';
+  if (t.startsWith('video/')) return 'video';
+  if (t.startsWith('audio/')) return 'audio';
+  return 'document';
+}
+$('btn-attach').addEventListener('click', () => $('attachinput').click());
+$('attachinput').addEventListener('change', () => {
+  const input = $('attachinput');
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (file) sendFile(file);
+});
+async function sendFile(file) {
+  const MAX = 16 * 1024 * 1024;
+  showAttachError('');
+  if (!currentJid) return;
+  if (file.size > MAX) { showAttachError('Files must be 16 MB or smaller.'); return; }
+  const kind = kindForFile(file);
+  const caption = ($('msginput').value || '').trim();
+  setSending(true, 'Uploading ' + (file.name || 'file'));
+  try {
+    const b64 = await fileToBase64(file);
+    const body = { jid: currentJid, kind, dataBase64: b64, fileName: file.name || undefined, caption: caption.slice(0, 1024), mime: file.type || undefined };
+    const r = await api('send-media', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Could not send the file.');
+    if (caption) $('msginput').value = '';
+    announce((file.name || 'File') + ' sent');
+  } catch (err) {
+    showAttachError(err.message || 'Could not send the file.');
+  } finally {
+    setSending(false);
+  }
+}
+
+// ---- voice notes ----
+let recorder = null, recStream = null, recChunks = [], recTimer = null, recStart = 0, recCancel = false;
+function recLabel() {
+  const sec = Math.max(0, Math.floor((Date.now() - recStart) / 1000));
+  const el = $('rec-time');
+  if (el) el.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+}
+async function startRecording() {
+  if (!currentJid || sendBusy) return;
+  showAttachError('');
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    showAttachError('Recording is not supported in this browser. Attach an audio file instead.');
+    return;
+  }
+  try {
+    recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (_) {
+    showAttachError('Microphone access is blocked. Allow it in the browser and try again.');
+    return;
+  }
+  const types = ['audio/ogg;codecs=opus', 'audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+  const mimeType = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  recChunks = [];
+  recCancel = false;
+  recorder = new MediaRecorder(recStream, mimeType ? { mimeType } : undefined);
+  recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) recChunks.push(ev.data); };
+  recorder.onstop = finishRecording;
+  recorder.start();
+  recStart = Date.now();
+  $('btn-mic').setAttribute('aria-pressed', 'true');
+  $('btn-mic').disabled = true;
+  $('recording').hidden = false;
+  recLabel();
+  recTimer = setInterval(() => {
+    recLabel();
+    if (Date.now() - recStart >= 120000) { announce('Recording stopped at 2 minutes'); stopRecording(false); }
+  }, 250);
+  announce('Recording. Press Send voice note when done.');
+  $('btn-rec-send').focus();
+}
+function stopRecording(cancel) {
+  recCancel = !!cancel;
+  if (recTimer) { clearInterval(recTimer); recTimer = null; }
+  if (recStream) { recStream.getTracks().forEach(t => t.stop()); recStream = null; }
+  if (recorder && recorder.state !== 'inactive') recorder.stop();
+}
+async function finishRecording() {
+  const blob = new Blob(recChunks, { type: (recorder && recorder.mimeType) || 'audio/webm' });
+  recorder = null;
+  recChunks = [];
+  $('recording').hidden = true;
+  $('btn-mic').setAttribute('aria-pressed', 'false');
+  $('btn-mic').disabled = sendBusy;
+  $('msginput').focus();
+  if (recCancel) { announce('Recording cancelled'); return; }
+  if (!blob.size) { showAttachError('Nothing was recorded. Try again.'); return; }
+  const mime = blob.type || 'audio/webm';
+  const MAX = 16 * 1024 * 1024;
+  if (blob.size > MAX) { showAttachError('Voice messages must be 16 MB or smaller.'); return; }
+  setSending(true, 'Uploading voice message');
+  try {
+    const b64 = await fileToBase64(blob);
+    const r = await api('send-media', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jid: currentJid, kind: 'voice', dataBase64: b64, fileName: 'voice.ogg', mime }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Could not send the voice message.');
+    announce('Voice message sent');
+  } catch (err) {
+    showAttachError(err.message || 'Could not send the voice message.');
+  } finally {
+    setSending(false);
+  }
+}
+$('btn-mic').addEventListener('click', () => startRecording());
+$('btn-rec-cancel').addEventListener('click', () => { stopRecording(true); $('btn-mic').focus(); });
+$('btn-rec-send').addEventListener('click', () => stopRecording(false));
+
+// ---- search inside the open chat ----
+function setChatSearch(open, keepFocus) {
+  const bar = $('chatsearch');
+  const btn = $('btn-chat-search');
+  if (!bar || !btn) return;
+  bar.hidden = !open;
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) { $('msgsearch').focus(); return; }
+  $('msgsearch').value = '';
+  applyChatSearch();
+  if (!keepFocus) btn.focus();
+}
+function applyChatSearch() {
+  const input = $('msgsearch');
+  const q = input ? input.value.trim().toLowerCase() : '';
+  let n = 0;
+  for (const el of document.querySelectorAll('#messages .msg')) {
+    const hit = !!q && String(el.dataset.text || '').toLowerCase().includes(q);
+    el.classList.toggle('search-dim', !!q && !hit);
+    el.classList.toggle('search-hit', hit);
+    if (hit) n++;
+  }
+  const count = $('searchcount');
+  if (count) count.textContent = q ? `${n} match${n === 1 ? '' : 'es'}` : '';
+}
+$('btn-chat-search').addEventListener('click', () => setChatSearch($('chatsearch').hidden));
+$('btn-close-search').addEventListener('click', () => setChatSearch(false));
+$('msgsearch').addEventListener('input', applyChatSearch);
+$('msgsearch').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setChatSearch(false); }
+});
+
+// ---- posting a status ----
+function pickStatusImage(file) {
+  statusImage = file || null;
+  const pick = $('statuspick');
+  const clear = $('btn-status-clear');
+  if (pick) { pick.hidden = !statusImage; pick.textContent = statusImage ? `Attached: ${statusImage.name}` : ''; }
+  if (clear) clear.hidden = !statusImage;
+}
+$('btn-status-image').addEventListener('click', () => $('statusfile').click());
+$('statusfile').addEventListener('change', () => {
+  const input = $('statusfile');
+  const file = input.files && input.files[0];
+  input.value = '';
+  if (file) pickStatusImage(file);
+});
+$('btn-status-clear').addEventListener('click', () => pickStatusImage(null));
+$('btn-status-post').addEventListener('click', async () => {
+  const out = $('statuspost-msg');
+  const text = ($('statustext').value || '').trim();
+  if (!text && !statusImage) { if (out) out.textContent = 'Write something or add an image first.'; return; }
+  if (out) out.textContent = 'Posting…';
+  try {
+    let dataBase64;
+    let mime;
+    if (statusImage) {
+      if (statusImage.size > 5 * 1024 * 1024) throw new Error('Status images must be 5 MB or smaller.');
+      if (statusImage.type && !/^image\//.test(statusImage.type)) throw new Error('A status can only carry an image.');
+      dataBase64 = await fileToBase64(statusImage);
+      mime = statusImage.type || 'image/jpeg';
+    }
+    const r = await api('status', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: statusImage ? '' : text, caption: statusImage ? text : '', dataBase64, mime }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Could not post the status.');
+    if (out) out.textContent = 'Status posted. It is visible for 24 hours.';
+    $('statustext').value = '';
+    pickStatusImage(null);
+    announce('Status posted');
+  } catch (err) {
+    if (out) out.textContent = err.message || 'Could not post the status.';
+  }
+});
+
 $('search').addEventListener('input', () => { renderChats(); renderContacts(); renderStatuses(lastStatuses); });
 $('btn-wa-logout').addEventListener('click', async () => {
   if (!confirm('Disconnect this WhatsApp number from the panel?')) return;

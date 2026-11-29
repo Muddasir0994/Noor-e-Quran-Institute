@@ -22,7 +22,18 @@ const MAX_PER_CHAT = 300;
 
 export interface WaStatus { status: string; me: string | null; hasQr: boolean; lastError: string | null }
 export interface ChatItem { id: string; name?: string; unreadCount?: number; lastTime?: number; lastText?: string }
-export interface MsgItem { id: string; fromMe: boolean; text: string; ts: number; sender: string; status?: number; media?: boolean }
+export interface MsgItem {
+  id: string; fromMe: boolean; text: string; ts: number; sender: string; status?: number;
+  media?: boolean;
+  mediaKind?: 'image' | 'video' | 'audio' | 'document';
+  mime?: string;
+  fileName?: string;
+  fileSize?: number;
+  reactions?: Record<string, string>;
+  quotedId?: string;
+  quotedText?: string;
+  quotedSender?: string;
+}
 export interface ProfileInfo {
   jid: string;
   name: string;
@@ -32,12 +43,23 @@ export interface ProfileInfo {
   description?: string | null;
 }
 
-// ---------- image media ----------
-// Image bytes are kept OUT of the message store JSON: each picture is its own
-// record under the key `media:<chatJid>:<messageId>` holding base64. That is a
-// row in wa_panel_store when Supabase is configured, otherwise a file under
-// data/whatsapp/media. The message record only carries `media: true`.
+// ---------- media ----------
+// Media bytes are kept OUT of the message store JSON: each item is its own
+// record under the key `media:<chatJid>:<messageId>`. That is a row in
+// wa_panel_store when Supabase is configured, otherwise a file under
+// data/whatsapp/media. The value is a JSON string { mime, name, data } with
+// data in base64. Records written before MIME types were stored are plain
+// base64 strings and read back as image/jpeg, so old media keeps working.
+// The message record carries `media: true` plus kind, mime and file details.
+export type MediaKind = 'image' | 'video' | 'audio' | 'document';
+export interface StoredMedia { data: Buffer; mime: string; name?: string }
+interface MediaRef { kind: MediaKind; mime: string; fileName?: string; fileSize?: number }
+
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
+export const MAX_MEDIA_BYTES = 16 * 1024 * 1024;
+const CAPS: Record<MediaKind, number> = {
+  image: MAX_IMAGE_BYTES, video: MAX_MEDIA_BYTES, audio: MAX_MEDIA_BYTES, document: MAX_MEDIA_BYTES,
+};
 const MEDIA_DIR = path.join(WA_DATA_DIR, 'media');
 const mediaKey = (chatJid: string, id: string): string => `media:${chatJid}:${id}`;
 const mediaPath = (key: string): string =>
@@ -54,67 +76,124 @@ async function readMediaRaw(chatJid: string, id: string): Promise<string | null>
   } catch { return null; }
 }
 
-async function writeMediaRaw(chatJid: string, id: string, b64: string): Promise<void> {
+async function writeMediaRaw(chatJid: string, id: string, raw: string): Promise<void> {
   const key = mediaKey(chatJid, id);
-  if (isSupabaseConfigured()) { await kvSet(key, b64); return; }
+  if (isSupabaseConfigured()) { await kvSet(key, raw); return; }
   await fs.promises.mkdir(MEDIA_DIR, { recursive: true });
-  await fs.promises.writeFile(mediaPath(key), b64);
+  await fs.promises.writeFile(mediaPath(key), raw);
 }
 
-export async function getMedia(chatJid: string, messageId: string): Promise<Buffer | null> {
-  const b64 = await readMediaRaw(chatJid, messageId);
-  if (!b64) return null;
-  const buf = Buffer.from(b64, 'base64');
-  return buf.length ? buf : null;
+interface MediaPayload { mime: string; name?: string; data: string }
+async function readMediaPayload(chatJid: string, id: string): Promise<MediaPayload | null> {
+  const raw = await readMediaRaw(chatJid, id);
+  if (!raw) return null;
+  if (raw.trimStart().startsWith('{')) {
+    try {
+      const j = JSON.parse(raw);
+      if (j && typeof j.data === 'string' && j.data) {
+        return {
+          mime: typeof j.mime === 'string' && j.mime ? j.mime : 'image/jpeg',
+          name: typeof j.name === 'string' && j.name ? j.name : undefined,
+          data: j.data,
+        };
+      }
+    } catch { /* not our JSON envelope: treat the raw value as base64 */ }
+  }
+  return { mime: 'image/jpeg', data: raw };
+}
+
+export async function getMedia(chatJid: string, messageId: string): Promise<StoredMedia | null> {
+  const rec = await readMediaPayload(chatJid, messageId);
+  if (!rec) return null;
+  const buf = Buffer.from(rec.data, 'base64');
+  if (!buf.length) return null;
+  return { data: buf, mime: rec.mime, name: rec.name };
+}
+
+// Message wrappers Baileys puts around the real content (view-once, edited,
+// document with caption, ephemeral).
+function unwrapContent(msg: any): any {
+  let m = msg?.message || msg || {};
+  for (const wrap of ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'editedMessage', 'documentWithCaptionMessage']) {
+    if (m?.[wrap]?.message) m = m[wrap].message;
+  }
+  return m || {};
 }
 
 function imageOf(msg: any): any | null {
-  let m = msg?.message || {};
-  for (const wrap of ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'editedMessage', 'documentWithCaptionMessage']) {
-    if (m[wrap]?.message) m = m[wrap].message;
+  return unwrapContent(msg).imageMessage || null;
+}
+
+const baseType = (v: any, fallback: string): string => {
+  const s = String(v || '').split(';')[0].trim().toLowerCase();
+  return s || fallback;
+};
+
+// What kind of media a message carries, with its real MIME type and the
+// declared size (used to skip anything over the cap before downloading).
+function mediaRefOf(msg: any): MediaRef | null {
+  const m = unwrapContent(msg);
+  if (m.imageMessage) {
+    return { kind: 'image', mime: baseType(m.imageMessage.mimetype, 'image/jpeg'), fileSize: Number(m.imageMessage.fileLength) || undefined };
   }
-  return m.imageMessage || null;
+  if (m.videoMessage) {
+    return { kind: 'video', mime: baseType(m.videoMessage.mimetype, 'video/mp4'), fileSize: Number(m.videoMessage.fileLength) || undefined };
+  }
+  if (m.audioMessage) {
+    const ptt = !!m.audioMessage.ptt;
+    return { kind: 'audio', mime: baseType(m.audioMessage.mimetype, ptt ? 'audio/ogg' : 'audio/mpeg'), fileSize: Number(m.audioMessage.fileLength) || undefined };
+  }
+  if (m.documentMessage) {
+    return {
+      kind: 'document',
+      mime: baseType(m.documentMessage.mimetype, 'application/octet-stream'),
+      fileName: m.documentMessage.fileName ? String(m.documentMessage.fileName) : undefined,
+      fileSize: Number(m.documentMessage.fileLength) || undefined,
+    };
+  }
+  return null;
 }
 
 const mediaTried = new Set<string>();
-const mediaQueue: Array<{ chatJid: string; msg: any; onStored: (ok: boolean) => void }> = [];
+const mediaQueue: Array<{ chatJid: string; msg: any; onStored: (ref: MediaRef | null) => void }> = [];
 let mediaBusy = 0;
 const MEDIA_CONCURRENCY = 2;
 
-async function storeImage(job: { chatJid: string; msg: any }): Promise<boolean> {
-  const id = String(job.msg.key.id);
-  const img = imageOf(job.msg);
-  const declared = Number(img?.fileLength || 0);
-  if (declared && declared > MAX_IMAGE_BYTES) return false;
-  if (!sock || state.status !== 'connected') return false;
-  if (await readMediaRaw(job.chatJid, id)) return true; // already stored
+async function storeMedia(job: { chatJid: string; msg: any }): Promise<MediaRef | null> {
+  const id = String(job.msg.key?.id || '');
+  const ref = mediaRefOf(job.msg);
+  if (!id || !ref) return null;
+  const cap = CAPS[ref.kind];
+  if (ref.fileSize && ref.fileSize > cap) return null;
+  if (!sock || state.status !== 'connected') return null;
+  if (await readMediaRaw(job.chatJid, id)) return { ...ref, fileSize: ref.fileSize }; // already stored
   const downloaded: any = await downloadMediaMessage(job.msg, 'buffer', {}, {
     logger: pino({ level: 'silent' }),
     reuploadRequest: sock.updateMediaMessage,
   });
   const bytes = Buffer.isBuffer(downloaded) ? downloaded : Buffer.from(downloaded || []);
-  if (!bytes.length || bytes.length > MAX_IMAGE_BYTES) return false;
-  await writeMediaRaw(job.chatJid, id, bytes.toString('base64'));
-  return true;
+  if (!bytes.length || bytes.length > cap) return null;
+  await writeMediaRaw(job.chatJid, id, JSON.stringify({ mime: ref.mime, name: ref.fileName || null, data: bytes.toString('base64') }));
+  return { ...ref, fileSize: bytes.length };
 }
 
 function pumpMedia(): void {
   while (mediaBusy < MEDIA_CONCURRENCY && mediaQueue.length) {
     const job = mediaQueue.shift()!;
     mediaBusy++;
-    storeImage(job)
-      .then(ok => job.onStored(ok))
-      .catch(() => job.onStored(false))
+    storeMedia(job)
+      .then(ref => job.onStored(ref))
+      .catch(() => job.onStored(null))
       .finally(() => { mediaBusy--; pumpMedia(); });
   }
 }
 
-// Download an image in the background at most once per (chat, message).
-// `stored` is called with false for non-images, oversized pictures and
-// failures, so callers can just flip their media flag when it is true.
-function queueMedia(chatJid: string, msg: any, onStored: (ok: boolean) => void): void {
+// Download media in the background at most once per (chat, message).
+// `stored` is called with null for non-media, oversized items and failures,
+// so callers can just flip their media fields when it is set.
+function queueMedia(chatJid: string, msg: any, onStored: (ref: MediaRef | null) => void): void {
   const id = msg?.key?.id;
-  if (!id || !imageOf(msg)) { onStored(false); return; }
+  if (!id || !mediaRefOf(msg)) { onStored(null); return; }
   const key = mediaKey(chatJid, id);
   if (mediaTried.has(key)) return;
   mediaTried.add(key);
@@ -202,23 +281,37 @@ function resolveName(c: ChatItem): string {
   return numPart;
 }
 
-function textOf(msg: any): string {
-  let m = msg.message || {};
-  for (const wrap of ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'editedMessage', 'documentWithCaptionMessage']) {
-    if (m[wrap]?.message) m = m[wrap].message;
-  }
+function textOfContent(m: any): string {
+  if (!m) return '';
   if (m.protocolMessage || m.reactionMessage || m.pollCreationMessage || m.pollUpdateMessage) return '';
   if (m.conversation) return m.conversation;
   if (m.extendedTextMessage?.text) return m.extendedTextMessage.text;
   if (m.imageMessage) return m.imageMessage.caption ? `[Photo] ${m.imageMessage.caption}` : '[Photo]';
   if (m.videoMessage) return m.videoMessage.caption ? `[Video] ${m.videoMessage.caption}` : '[Video]';
-  if (m.audioMessage) return '[Voice message]';
+  if (m.audioMessage) return m.audioMessage.ptt === false ? '[Audio]' : '[Voice message]';
   if (m.documentMessage) return `[Document] ${m.documentMessage.fileName || ''}`.trim();
   if (m.stickerMessage) return '[Sticker]';
   if (m.contactMessage) return `[Contact] ${m.contactMessage.displayName || ''}`.trim();
   if (m.locationMessage) return '[Location]';
   if (m.liveLocationMessage) return '[Location]';
   return '';
+}
+
+function textOf(msg: any): string {
+  return textOfContent(unwrapContent(msg));
+}
+
+// The quoted message a reply points at: its id, a short text and who wrote
+// it. Empty when the message is not a reply.
+function quoteOf(content: any): { quotedId?: string; quotedText?: string; quotedSender?: string } | null {
+  const ci = content?.extendedTextMessage?.contextInfo || content?.imageMessage?.contextInfo
+    || content?.videoMessage?.contextInfo || content?.audioMessage?.contextInfo
+    || content?.documentMessage?.contextInfo || content?.stickerMessage?.contextInfo;
+  if (!ci || !ci.quotedMessage) return null;
+  const quotedText = textOfContent(ci.quotedMessage).slice(0, 500) || '[Message]';
+  const senderJid = ci.participant ? toPn(String(ci.participant)) : '';
+  const quotedSender = senderJid ? personName(senderJid) : undefined;
+  return { quotedId: ci.stanzaId ? String(ci.stanzaId) : undefined, quotedText, quotedSender };
 }
 
 function upsertChat(c: any): void {
@@ -257,8 +350,8 @@ function recordStatus(msg: any): void {
   // `status:<sender>` so /api/media serves them with the same endpoint; the
   // item only flips to media:true once the download actually succeeded.
   if (imageOf(msg)) {
-    queueMedia(`status:${sender}`, msg, (ok) => {
-      if (!ok) return;
+    queueMedia(`status:${sender}`, msg, (ref) => {
+      if (!ref) return;
       const live = (statuses.get(sender) || []).find(x => x.id === item.id);
       if (!live) return;
       live.media = true;
@@ -281,6 +374,39 @@ export function listStatuses(): { sender: string; name: string; items: StatusIte
   return out.sort((a, b) => b.lastTime - a.lastTime).slice(0, 100);
 }
 
+// Apply a reaction (or remove it when the emoji is empty) to the message it
+// targets. Used for reactions arriving live and for our own /api/react.
+function applyReaction(jid: string, react: any): MsgItem | null {
+  const targetId = react?.key?.id ? String(react.key.id) : '';
+  if (!targetId) return null;
+  const fromMe = !!react?.key?.fromMe;
+  const sender = fromMe ? 'me' : String(react?.key?.participantAlt || react?.key?.participant || toPn(jid));
+  const emoji = String(react?.text || '').trim().slice(0, 16);
+  const candidates = new Set<string>([jid, toPn(jid)]);
+  if (react?.key?.remoteJid) { candidates.add(String(react.key.remoteJid)); candidates.add(toPn(String(react.key.remoteJid))); }
+  for (const key of candidates) {
+    const rec = (messages.get(key) || []).find(x => x.id === targetId);
+    if (!rec) continue;
+    const next: Record<string, string> = { ...(rec.reactions || {}) };
+    if (emoji) next[sender] = emoji; else delete next[sender];
+    rec.reactions = Object.keys(next).length ? next : undefined;
+    saveStore();
+    emit('message', { jid: key, message: rec, update: true });
+    return rec;
+  }
+  return null;
+}
+
+// Change fields on a stored message and tell the panel to re-render it.
+function patchMessage(jid: string, id: string, patch: Partial<MsgItem>): MsgItem | null {
+  const rec = (messages.get(jid) || []).find(x => x.id === id);
+  if (!rec) return null;
+  Object.assign(rec, patch);
+  saveStore();
+  emit('message', { jid, message: rec, update: true });
+  return rec;
+}
+
 function recordMessage(msg: any, notify: boolean): void {
   let jid: string | undefined = msg.key?.remoteJid;
   if (!jid || !msg.message) return;
@@ -290,8 +416,12 @@ function recordMessage(msg: any, notify: boolean): void {
     lidToPn.set(jid, String(alt));
     jid = String(alt);
   }
-  const text = textOf(msg);
+  const content = unwrapContent(msg);
+  if (content.reactionMessage) { applyReaction(jid, content.reactionMessage); return; }
+  const text = textOfContent(content);
   if (!text) return;
+  const ref = mediaRefOf(msg);
+  const quote = quoteOf(content);
   const item: MsgItem = {
     id: msg.key.id,
     fromMe: !!msg.key.fromMe,
@@ -300,6 +430,17 @@ function recordMessage(msg: any, notify: boolean): void {
     sender: msg.key.participantAlt || msg.key.participant || (msg.key.fromMe ? 'me' : jid),
     status: (msg as any).status != null ? Number((msg as any).status) : undefined,
   };
+  if (ref) {
+    item.mediaKind = ref.kind;
+    item.mime = ref.mime;
+    if (ref.fileName) item.fileName = ref.fileName;
+    if (ref.fileSize) item.fileSize = ref.fileSize;
+  }
+  if (quote) {
+    if (quote.quotedId) item.quotedId = quote.quotedId;
+    if (quote.quotedText) item.quotedText = quote.quotedText;
+    if (quote.quotedSender) item.quotedSender = quote.quotedSender;
+  }
   const arr = messages.get(jid) || [];
   if (!arr.some(x => x.id === item.id)) {
     arr.push(item);
@@ -319,15 +460,19 @@ function recordMessage(msg: any, notify: boolean): void {
   saveStore();
   emit('message', { jid, message: item });
   emit('chats', listChats());
-  // Store the picture bytes in the background, then tell the open panel to
-  // re-render so the bubble swaps to the image without a reload.
+  // Store the bytes in the background, then tell the open panel to re-render
+  // so the bubble swaps to the media without a reload.
   const mediaJid: string = jid;
-  if (imageOf(msg)) {
-    queueMedia(mediaJid, msg, (ok) => {
-      if (!ok) return;
+  if (ref) {
+    queueMedia(mediaJid, msg, (stored) => {
+      if (!stored) return;
       const rec = (messages.get(mediaJid) || []).find(x => x.id === item.id);
       if (!rec) return;
       rec.media = true;
+      rec.mediaKind = stored.kind;
+      rec.mime = stored.mime;
+      if (stored.fileName) rec.fileName = stored.fileName;
+      if (stored.fileSize) rec.fileSize = stored.fileSize;
       saveStore();
       emit('message', { jid: mediaJid, message: rec, update: true });
     });
@@ -646,11 +791,15 @@ async function connect(): Promise<void> {
   });
   sock.ev.on('messages.update', (list: any[]) => {
     for (const u of list || []) {
-      if (!u.key?.id || u.update?.status == null) continue;
+      if (!u.key?.id) continue;
       let jid: string | undefined = u.key.remoteJid;
       if (!jid) continue;
       const alt = u.key.remoteJidAlt;
       if (jid.endsWith('@lid') && alt && String(alt).endsWith('@s.whatsapp.net')) jid = String(alt);
+      // Reactions can arrive as an update rather than a new message.
+      const react = u.update?.message ? unwrapContent(u.update.message).reactionMessage : null;
+      if (react) { applyReaction(jid, react); continue; }
+      if (u.update?.status == null) continue;
       const arr = messages.get(jid);
       const item = arr?.find(x => x.id === u.key.id);
       if (item) { item.status = Number(u.update.status); saveStore(); emit('message', { jid, message: item, update: true }); }
@@ -658,11 +807,157 @@ async function connect(): Promise<void> {
   });
 }
 
-export async function sendText(jid: string, text: string): Promise<void> {
+export interface QuoteRef { id: string; text?: string; sender?: string; fromMe?: boolean }
+
+// A minimal WAMessage for Baileys' `quoted` option: the server only reads the
+// key (stanza id, sender) and message (preview text) from it.
+function quotedMessage(jid: string, quote: QuoteRef): any {
+  return {
+    key: { remoteJid: jid, id: quote.id, fromMe: !!quote.fromMe },
+    message: { conversation: quote.text || '' },
+    messageTimestamp: Math.floor(Date.now() / 1000),
+  };
+}
+
+const chatTarget = (jid: string): string => (jid.endsWith('@lid') ? (lidToPn.get(jid) || jid) : jid);
+
+export async function sendText(jid: string, text: string, quote?: QuoteRef): Promise<void> {
   if (!sock || state.status !== 'connected') throw new Error('WhatsApp is not connected');
-  const target = jid.endsWith('@lid') ? (lidToPn.get(jid) || jid) : jid;
-  const sent = await sock.sendMessage(target, { text });
-  if (sent) recordMessage(sent, false);
+  const target = chatTarget(jid);
+  const opts = quote && quote.id ? { quoted: quotedMessage(target, quote) } : undefined;
+  const sent = await sock.sendMessage(target, { text }, opts);
+  if (!sent) return;
+  recordMessage(sent, false);
+  if (quote && quote.id && sent.key?.id) {
+    patchMessage(String(sent.key.remoteJid || target), String(sent.key.id), {
+      quotedId: quote.id,
+      quotedText: quote.text || '[Message]',
+      quotedSender: quote.sender,
+    });
+  }
+}
+
+export interface SendMediaInput {
+  kind: 'image' | 'video' | 'document' | 'audio' | 'voice';
+  data: Buffer;
+  fileName?: string;
+  caption?: string;
+  mime?: string;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  pdf: 'application/pdf', doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  txt: 'text/plain', csv: 'text/csv', zip: 'application/zip',
+  mp3: 'audio/mpeg', ogg: 'audio/ogg', m4a: 'audio/mp4', wav: 'audio/wav',
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp',
+  mp4: 'video/mp4', mov: 'video/quicktime', '3gp': 'video/3gpp',
+};
+
+function mimeFor(name: string | undefined, hinted: string | undefined): string | undefined {
+  if (hinted) return hinted;
+  const ext = String(name || '').split('.').pop()?.toLowerCase() || '';
+  return MIME_BY_EXT[ext];
+}
+
+// Upload a file from the panel and send it as WhatsApp media. The bytes are
+// written to the media store under the sent message id up front, so the
+// outgoing bubble renders the photo/audio/document it just sent instead of a
+// text placeholder.
+export async function sendMedia(jid: string, input: SendMediaInput): Promise<void> {
+  if (!sock || state.status !== 'connected') throw new Error('WhatsApp is not connected');
+  if (!input.data.length) throw new Error('That file is empty.');
+  if (input.data.length > MAX_MEDIA_BYTES) throw new Error('Files must be 16 MB or smaller.');
+  const target = chatTarget(jid);
+  const caption = (input.caption || '').trim().slice(0, 1024);
+  const fileName = (input.fileName || '').replace(/[\r\n"]/g, '').trim().slice(0, 180) || undefined;
+  const mime = mimeFor(fileName, input.mime);
+  let content: any;
+  let recordKind: MediaKind;
+  let label: string;
+  switch (input.kind) {
+    case 'image':
+      content = { image: input.data, caption: caption || undefined };
+      recordKind = 'image';
+      label = caption ? `[Photo] ${caption}` : '[Photo]';
+      break;
+    case 'video':
+      content = { video: input.data, caption: caption || undefined, mimetype: mime || 'video/mp4' };
+      recordKind = 'video';
+      label = caption ? `[Video] ${caption}` : '[Video]';
+      break;
+    case 'document':
+      content = { document: input.data, fileName: fileName || 'file', caption: caption || undefined, mimetype: mime || 'application/octet-stream' };
+      recordKind = 'document';
+      label = `[Document] ${fileName || ''}`.trim();
+      break;
+    case 'voice':
+      content = { audio: input.data, mimetype: mime || 'audio/ogg; codecs=opus', ptt: true };
+      recordKind = 'audio';
+      label = '[Voice message]';
+      break;
+    default:
+      content = { audio: input.data, mimetype: mime || 'audio/mpeg', ptt: false };
+      recordKind = 'audio';
+      label = '[Audio]';
+  }
+  const sent = await sock.sendMessage(target, content);
+  if (!sent?.key?.id) return;
+  recordMessage(sent, false);
+  const recJid = String(sent.key.remoteJid || target);
+  const id = String(sent.key.id);
+  const storedMime = baseType(mime, recordKind === 'document' ? 'application/octet-stream' : recordKind === 'video' ? 'video/mp4' : recordKind === 'audio' ? (input.kind === 'voice' ? 'audio/ogg' : 'audio/mpeg') : 'image/jpeg');
+  try {
+    await writeMediaRaw(recJid, id, JSON.stringify({ mime: storedMime, name: fileName || null, data: input.data.toString('base64') }));
+  } catch (e: any) {
+    console.error('[whatsapp] storing sent media failed:', e.message);
+  }
+  patchMessage(recJid, id, { text: label, media: true, mediaKind: recordKind, mime: storedMime, fileName, fileSize: input.data.length });
+}
+
+export async function sendReaction(jid: string, messageId: string, emoji: string, fromMe: boolean): Promise<void> {
+  if (!sock || state.status !== 'connected') throw new Error('WhatsApp is not connected');
+  const target = chatTarget(jid);
+  const clean = emoji.trim().slice(0, 16);
+  await sock.sendMessage(target, { react: { text: clean, key: { remoteJid: target, id: messageId, fromMe } } });
+  const rec = (messages.get(jid) || []).find(x => x.id === messageId);
+  if (!rec) return;
+  const next: Record<string, string> = { ...(rec.reactions || {}) };
+  if (clean) next.me = clean; else delete next.me;
+  patchMessage(jid, messageId, { reactions: Object.keys(next).length ? next : undefined });
+}
+
+export interface StatusInput { text?: string; data?: Buffer; mime?: string; caption?: string }
+
+function statusRecipients(): string[] {
+  const out = new Set<string>();
+  for (const c of listContacts()) {
+    const pn = toPn(c.id);
+    if (pn.endsWith('@s.whatsapp.net')) out.add(pn);
+    if (out.size >= 500) break;
+  }
+  return [...out];
+}
+
+// Post to the owner's own status (visible for 24h to their contacts).
+export async function sendStatus(input: StatusInput): Promise<void> {
+  if (!sock || state.status !== 'connected') throw new Error('WhatsApp is not connected');
+  const text = (input.text || '').trim().slice(0, 700);
+  const caption = (input.caption || '').trim().slice(0, 300);
+  const recipients = statusRecipients();
+  const opts = recipients.length ? { statusJidList: recipients } : {};
+  if (input.data && input.data.length) {
+    if (!/^image\//i.test(input.mime || '')) throw new Error('A status can carry text or one image.');
+    if (input.data.length > 5 * 1024 * 1024) throw new Error('Status images must be 5 MB or smaller.');
+    await sock.sendMessage('status@broadcast', { image: input.data, caption: caption || undefined }, opts);
+    return;
+  }
+  if (!text) throw new Error('Write something or add an image.');
+  await sock.sendMessage('status@broadcast', { text }, opts);
 }
 
 export async function logout(): Promise<void> {
