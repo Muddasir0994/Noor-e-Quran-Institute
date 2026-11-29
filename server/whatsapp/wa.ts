@@ -881,7 +881,7 @@ async function connect(): Promise<void> {
         status: loggedOut ? 'logged_out' : 'reconnecting',
         lastError: loggedOut ? 'WhatsApp logged this session out. Scan the QR code again.' : null,
       });
-      if (!loggedOut) setTimeout(() => { connect().catch(e => console.error('[whatsapp] reconnect failed:', e.message)); }, 3000);
+      if (!loggedOut) setTimeout(() => { void bootWithRetry(); }, 3000);
     }
   });
   sock.ev.on('messaging-history.set', ({ chats: hChats, contacts: hContacts, messages: hMessages }: any) => {
@@ -1084,21 +1084,42 @@ export async function logout(): Promise<void> {
   try { await getStateProvider().restoreAuth({}); } catch { /* ignore */ }
   currentQr = null;
   setState({ status: 'logged_out', me: null });
-  setTimeout(() => { connect().catch(() => { /* ignore */ }); }, 1000);
+  setTimeout(() => { void bootWithRetry(); }, 1000);
+}
+
+// Boot (and reboot) with retries: a brief storage/database outage must not
+// strand the panel in its error state (seen live 2026-11-30: a transient
+// Supabase 522 left the panel dead until a manual redeploy). loadStore +
+// connect are retried every 30s until the socket exists; later drops are
+// handled by the connection.update close handler, which routes through here
+// too. loadStore is idempotent, so re-entry is safe.
+let bootInProgress = false;
+export async function bootWithRetry(): Promise<void> {
+  if (bootInProgress) return;
+  bootInProgress = true;
+  try {
+    for (;;) {
+      try {
+        await loadStore();
+        await connect();
+        return;
+      } catch (e: any) {
+        console.error('[whatsapp] start failed, retrying in 30s:', e.message);
+        setState({ status: 'error', lastError: e.message });
+        await new Promise(r => setTimeout(r, 30000));
+      }
+    }
+  } finally {
+    bootInProgress = false;
+  }
 }
 
 export function startWhatsApp(): void {
-  (async () => {
-    if (isSupabaseConfigured()) {
-      registerSupabaseProvider();
-      console.log('[whatsapp] Storage: Supabase (session + messages + backups persist across restarts)');
-    } else {
-      console.log('[whatsapp] Storage: local files (set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for persistent storage)');
-    }
-    await loadStore();
-    await connect();
-  })().catch(e => {
-    console.error('[whatsapp] connect failed:', e.message);
-    setState({ status: 'error', lastError: e.message });
-  });
+  if (isSupabaseConfigured()) {
+    registerSupabaseProvider();
+    console.log('[whatsapp] Storage: Supabase (session + messages + backups persist across restarts)');
+  } else {
+    console.log('[whatsapp] Storage: local files (set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for persistent storage)');
+  }
+  void bootWithRetry();
 }

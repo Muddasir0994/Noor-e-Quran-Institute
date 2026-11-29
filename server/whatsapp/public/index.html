@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WhatsApp Panel</title>
-<link rel="stylesheet" href="style.css?v=8">
+<link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
 <div id="app">
@@ -71,6 +71,7 @@
         <button id="btn-close-search" type="button" class="icon-btn" aria-label="Close chat search">&#215;</button>
       </div>
       <div id="messages" role="log" aria-live="polite" aria-label="Messages"></div>
+      <button id="btn-scrolldown" type="button" class="scrolldown" aria-label="Scroll to latest messages" title="Latest messages" hidden>&#8595;</button>
       <form id="composer">
         <div id="replybar" class="replybar" hidden>
           <div class="reply-text">
@@ -132,6 +133,6 @@
 <div id="live" class="sr-only" role="status" aria-live="polite"></div>
 
 <script src="socket.io/socket.io.js"></script>
-<script src="app.js?v=8"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>

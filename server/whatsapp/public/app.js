@@ -247,13 +247,20 @@ function renderMessages(msgs) {
   if (!box) return;
   let html = '';
   let lastDay = '';
+  let prev = null;
   const now = Date.now();
   for (const m of currentMessages) {
     const day = new Date(m.ts).toDateString();
-    if (day !== lastDay) { html += `<div class="datechip">${escapeHtml(dayLabel(m.ts))}</div>`; lastDay = day; }
+    const newDay = day !== lastDay;
+    if (newDay) { html += `<div class="datechip">${escapeHtml(dayLabel(m.ts))}</div>`; lastDay = day; }
     // Design batch: only genuinely new messages pop in; history renders flat.
     const fresh = m.ts && (now - Number(m.ts)) < 3000;
-    html += bubble(m, currentJid).replace('class="msg ', `class="msg ${fresh ? 'msg-new ' : ''}`);
+    // v9 grouping: same sender, same day, under 2 minutes apart renders as
+    // one tight stack, like WhatsApp itself.
+    const gap = prev ? Number(m.ts) - Number(prev.ts) : -1;
+    const grouped = !newDay && !!prev && !!prev.fromMe === !!m.fromMe && gap >= 0 && gap < 120000;
+    html += bubble(m, currentJid).replace('class="msg ', `class="msg ${fresh ? 'msg-new ' : ''}${grouped ? 'grouped ' : ''}`);
+    prev = m;
   }
   box.innerHTML = html;
   applyChatSearch();
@@ -381,6 +388,19 @@ $('btn-back').addEventListener('click', () => {
   if (list) list.focus();
 });
 function scrollBottom() { const el = $('messages'); if (el) el.scrollTop = el.scrollHeight; }
+
+// v9: floating scroll-to-latest button, appears once the reader is
+// scrolled up away from the newest messages.
+(() => {
+  const boxEl = $('messages');
+  const btnEl = $('btn-scrolldown');
+  if (!boxEl || !btnEl) return;
+  boxEl.addEventListener('scroll', () => {
+    const dist = boxEl.scrollHeight - boxEl.scrollTop - boxEl.clientHeight;
+    btnEl.hidden = dist < 300;
+  }, { passive: true });
+  btnEl.addEventListener('click', () => { scrollBottom(); btnEl.hidden = true; });
+})();
 
 // ---- sending: text with optional quote, media uploads, voice notes ----
 function updateReplyBar() {
