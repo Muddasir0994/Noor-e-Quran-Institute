@@ -366,14 +366,26 @@ function personName(pn: string): string {
 // left out; @lid entries are folded into their phone number when known.
 export function listContacts(): { id: string; name: string }[] {
   const ids = new Set<string>();
-  for (const id of contacts.keys()) if (isDirectJid(id)) ids.add(toPn(id));
+  // Address-book entries count only when WhatsApp gave them a name. The map
+  // also holds thousands of nameless records for group participants and
+  // channel followers who are not contacts at all; listing them floods the
+  // tab with bare numbers and pushes real people past the cap.
+  for (const [id, c] of contacts) {
+    if (isDirectJid(id) && (c.name || c.notify)) ids.add(toPn(id));
+  }
+  // Everyone with a 1-to-1 chat counts, named or not.
   for (const c of chats.values()) if (isDirectJid(c.id)) ids.add(toPn(c.id));
   const out: { id: string; name: string }[] = [];
   for (const id of ids) {
     const name = personName(id);
     if (name) out.push({ id, name });
   }
-  return out.sort((a, b) => a.name.localeCompare(b.name)).slice(0, 1000);
+  // Named people first (alphabetical); number-only entries last, so the cap
+  // can never cut the real contacts.
+  const isNumber = (n: string) => /^[+\d][\d\s-]*$/.test(n);
+  return out
+    .sort((a, b) => (isNumber(a.name) ? 1 : 0) - (isNumber(b.name) ? 1 : 0) || a.name.localeCompare(b.name))
+    .slice(0, 1000);
 }
 
 export function getMe(): { id: string | null; name: string | null } {
