@@ -29,6 +29,7 @@ export interface MsgItem {
   mime?: string;
   fileName?: string;
   fileSize?: number;
+  mediaRaw?: any;
   reactions?: Record<string, string>;
   quotedId?: string;
   quotedText?: string;
@@ -110,6 +111,25 @@ export async function getMedia(chatJid: string, messageId: string): Promise<Stor
   return { data: buf, mime: rec.mime, name: rec.name };
 }
 
+// On-demand media: serve stored bytes when present, otherwise download the
+// message's media NOW from the download fields kept on its record, store the
+// bytes and serve them. This is what makes older photos, videos and voice
+// notes in a chat actually open when tapped, not just the ones that happened
+// to download in the background when they first arrived.
+export async function ensureMedia(chatJid: string, messageId: string): Promise<StoredMedia | null> {
+  const existing = await getMedia(chatJid, messageId);
+  if (existing) return existing;
+  if (!sock || state.status !== 'connected') return null;
+  const rec = (messages.get(chatJid) || []).find(x => x.id === messageId);
+  if (!rec || !rec.mediaRaw) return null;
+  try {
+    const ref = await storeMedia({ chatJid, msg: reviveMediaRaw(rec.mediaRaw) });
+    if (!ref) return null;
+    applyStoredMedia(chatJid, messageId, ref);
+    return getMedia(chatJid, messageId);
+  } catch { return null; }
+}
+
 // Message wrappers Baileys puts around the real content (view-once, edited,
 // document with caption, ephemeral).
 function unwrapContent(msg: any): any {
@@ -154,10 +174,62 @@ function mediaRefOf(msg: any): MediaRef | null {
   return null;
 }
 
-const mediaTried = new Set<string>();
+const MEDIA_CONTENT_KEYS = ['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage'] as const;
+
+// JSON-safe copy of one proto field: primitives pass through, binary fields
+// (mediaKey, hashes) become { $b64 } so the message store's JSON round trip
+// cannot destroy them, Long-like values collapse to numbers.
+function slimValue(v: any): any {
+  if (v === null || v === undefined) return undefined;
+  if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return v;
+  if (v instanceof Uint8Array) return { $b64: Buffer.from(v).toString('base64') };
+  if (typeof v.toJSON === 'function') {
+    const j = v.toJSON();
+    return (typeof j === 'number' || typeof j === 'string') ? j : undefined;
+  }
+  return undefined;
+}
+
+// The minimal fields Baileys needs to (re)download a media message later,
+// kept on the message record so media can be fetched on demand long after
+// the message arrived. Thumbnails are dropped to keep the record small.
+function extractMediaRaw(msg: any): any | null {
+  const m = unwrapContent(msg);
+  for (const k of MEDIA_CONTENT_KEYS) {
+    const c = m?.[k];
+    if (!c) continue;
+    const content: any = {};
+    for (const [f, v] of Object.entries(c)) {
+      if (f === 'jpegThumbnail') continue;
+      const s = slimValue(v);
+      if (s !== undefined) content[f] = s;
+    }
+    return {
+      type: k,
+      content,
+      key: { id: msg.key?.id, remoteJid: msg.key?.remoteJid, fromMe: !!msg.key?.fromMe, participant: msg.key?.participant },
+    };
+  }
+  return null;
+}
+
+// Rebuild a downloadable Baileys message from a stored mediaRaw record.
+function reviveMediaRaw(raw: any): any {
+  const content: any = {};
+  for (const [f, v] of Object.entries(raw?.content || {})) {
+    content[f] = (v && typeof v === 'object' && typeof (v as any).$b64 === 'string')
+      ? Buffer.from((v as any).$b64, 'base64')
+      : v;
+  }
+  return { key: raw?.key || {}, message: { [raw?.type || 'imageMessage']: content } };
+}
+
+const mediaAttempts = new Map<string, number>();
+const mediaActive = new Set<string>();
 const mediaQueue: Array<{ chatJid: string; msg: any; onStored: (ref: MediaRef | null) => void }> = [];
 let mediaBusy = 0;
 const MEDIA_CONCURRENCY = 2;
+const MEDIA_MAX_ATTEMPTS = 3;
 
 async function storeMedia(job: { chatJid: string; msg: any }): Promise<MediaRef | null> {
   const id = String(job.msg.key?.id || '');
@@ -188,18 +260,64 @@ function pumpMedia(): void {
   }
 }
 
-// Download media in the background at most once per (chat, message).
-// `stored` is called with null for non-media, oversized items and failures,
-// so callers can just flip their media fields when it is set.
+// Download media in the background, with retries: a failed download (socket
+// busy during history sync, a transient CDN error) is retried up to
+// MEDIA_MAX_ATTEMPTS times with a growing delay instead of being dropped
+// forever, which is what left most history media as text labels. `onStored`
+// fires once: with the ref on success, or null for non-media, oversized
+// items and exhausted attempts.
 function queueMedia(chatJid: string, msg: any, onStored: (ref: MediaRef | null) => void): void {
   const id = msg?.key?.id;
   if (!id || !mediaRefOf(msg)) { onStored(null); return; }
   const key = mediaKey(chatJid, id);
-  if (mediaTried.has(key)) return;
-  mediaTried.add(key);
-  if (mediaTried.size > 4000) mediaTried.clear();
-  mediaQueue.push({ chatJid, msg, onStored });
+  if (mediaActive.has(key)) return;
+  mediaActive.add(key);
+  const attempt = (mediaAttempts.get(key) || 0) + 1;
+  mediaAttempts.set(key, attempt);
+  if (mediaAttempts.size > 6000) mediaAttempts.clear();
+  mediaQueue.push({
+    chatJid, msg,
+    onStored: (ref) => {
+      if (ref) { mediaActive.delete(key); onStored(ref); return; }
+      if (attempt < MEDIA_MAX_ATTEMPTS) {
+        setTimeout(() => { mediaActive.delete(key); queueMedia(chatJid, msg, onStored); }, 20000 * attempt);
+        return;
+      }
+      mediaActive.delete(key);
+      onStored(null);
+    },
+  });
   pumpMedia();
+}
+
+// Flip a stored message record to media-available once its bytes are in.
+function applyStoredMedia(jid: string, id: string, stored: MediaRef): void {
+  const rec = (messages.get(jid) || []).find(x => x.id === id);
+  if (!rec) return;
+  rec.media = true;
+  rec.mediaKind = stored.kind;
+  rec.mime = stored.mime;
+  if (stored.fileName) rec.fileName = stored.fileName;
+  if (stored.fileSize) rec.fileSize = stored.fileSize;
+  saveStore();
+  emit('message', { jid, message: rec, update: true });
+}
+
+// After (re)connecting, backfill media bytes for recorded messages that
+// carry their download fields but never got stored (sync races, restarts).
+function sweepMediaBackfill(): void {
+  const pending: Array<{ jid: string; item: MsgItem }> = [];
+  for (const [jid, arr] of messages) {
+    for (const item of arr) {
+      if (item.mediaRaw && !item.media) pending.push({ jid, item });
+    }
+  }
+  pending.sort((a, b) => b.item.ts - a.item.ts);
+  for (const { jid, item } of pending.slice(0, 400)) {
+    queueMedia(jid, reviveMediaRaw(item.mediaRaw), (stored) => {
+      if (stored) applyStoredMedia(jid, item.id, stored);
+    });
+  }
 }
 
 let sock: any = null;
@@ -435,6 +553,8 @@ function recordMessage(msg: any, notify: boolean): void {
     item.mime = ref.mime;
     if (ref.fileName) item.fileName = ref.fileName;
     if (ref.fileSize) item.fileSize = ref.fileSize;
+    const raw = extractMediaRaw(msg);
+    if (raw) item.mediaRaw = raw;
   }
   if (quote) {
     if (quote.quotedId) item.quotedId = quote.quotedId;
@@ -442,11 +562,18 @@ function recordMessage(msg: any, notify: boolean): void {
     if (quote.quotedSender) item.quotedSender = quote.quotedSender;
   }
   const arr = messages.get(jid) || [];
-  if (!arr.some(x => x.id === item.id)) {
+  const existingRec = arr.find(x => x.id === item.id);
+  if (!existingRec) {
     arr.push(item);
     arr.sort((a, b) => a.ts - b.ts);
     while (arr.length > MAX_PER_CHAT) arr.shift();
     messages.set(jid, arr);
+  } else if (item.mediaRaw && !existingRec.mediaRaw) {
+    // Re-delivery of a message recorded before media download fields were
+    // kept: adopt them so its media can still be fetched on demand.
+    existingRec.mediaRaw = item.mediaRaw;
+    if (!existingRec.mediaKind && item.mediaKind) existingRec.mediaKind = item.mediaKind;
+    if (!existingRec.mime && item.mime) existingRec.mime = item.mime;
   }
   const chat: ChatItem = chats.get(jid) || {
     id: jid,
@@ -465,16 +592,7 @@ function recordMessage(msg: any, notify: boolean): void {
   const mediaJid: string = jid;
   if (ref) {
     queueMedia(mediaJid, msg, (stored) => {
-      if (!stored) return;
-      const rec = (messages.get(mediaJid) || []).find(x => x.id === item.id);
-      if (!rec) return;
-      rec.media = true;
-      rec.mediaKind = stored.kind;
-      rec.mime = stored.mime;
-      if (stored.fileName) rec.fileName = stored.fileName;
-      if (stored.fileSize) rec.fileSize = stored.fileSize;
-      saveStore();
-      emit('message', { jid: mediaJid, message: rec, update: true });
+      if (stored) applyStoredMedia(mediaJid, item.id, stored);
     });
   }
 }
@@ -752,6 +870,7 @@ async function connect(): Promise<void> {
       setState({ status: 'connected', me: sock.user ? String(sock.user.id).split(':')[0] : null, lastError: null });
       makeBackup('connected').catch(() => { /* ignore */ });
       ensureGroupNames().catch(() => { /* ignore */ });
+      sweepMediaBackfill();
     }
     if (connection === 'connecting') setState({ status: 'connecting' });
     if (connection === 'close') {

@@ -56,7 +56,10 @@ whatsappRouter.use((req: Request, res: Response, next: NextFunction) => {
 
 // Login page + shared stylesheet are reachable without the cookie.
 whatsappRouter.get('/login', (req: Request, res: Response) => res.sendFile(path.join(PUBLIC_DIR, 'login.html')));
-whatsappRouter.get('/style.css', (req: Request, res: Response) => res.sendFile(path.join(PUBLIC_DIR, 'style.css')));
+whatsappRouter.get('/style.css', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(PUBLIC_DIR, 'style.css'));
+});
 whatsappRouter.post('/login', (req: Request, res: Response) => {
   const pw = (req.body && req.body.password) || '';
   const ok = typeof pw === 'string' && pw.length === PASSWORD.length &&
@@ -84,7 +87,13 @@ function guard(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 whatsappRouter.use(guard);
-whatsappRouter.use(express.static(PUBLIC_DIR));
+// Panel HTML/CSS/JS must revalidate on every load: browsers and the app's
+// WebView otherwise keep serving a stale design after a panel update.
+whatsappRouter.use(express.static(PUBLIC_DIR, {
+  setHeaders: (res: Response, filePath: string) => {
+    if (/\.(?:css|js|html)$/.test(filePath)) res.setHeader('Cache-Control', 'no-cache');
+  },
+}));
 
 whatsappRouter.get('/api/status', (req: Request, res: Response) => res.json(wa.getStatus()));
 whatsappRouter.get('/api/qr', async (req: Request, res: Response) => {
@@ -121,7 +130,7 @@ whatsappRouter.get('/api/media', async (req: Request, res: Response) => {
   const id = String(req.query.id || '');
   if (!jid || !id) return res.status(400).json({ error: 'jid and id are required' });
   try {
-    const media = await wa.getMedia(jid, id);
+    const media = await wa.ensureMedia(jid, id);
     if (!media) return res.status(404).json({ error: 'media not found' });
     const name = sanitizeName(String(req.query.name || media.name || 'file'));
     res.setHeader('Content-Type', media.mime);

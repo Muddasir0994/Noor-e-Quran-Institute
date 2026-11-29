@@ -174,7 +174,15 @@ function fmtSize(n) {
 // One renderer per media kind: a photo, a playable video, an inline audio
 // player (voice notes too) or a downloadable document row.
 function mediaHtml(m, jid) {
-  if (!m.media) return '';
+  // Render the player whenever the message is known to carry media, even if
+  // its bytes are not stored yet: requesting /api/media makes the server
+  // download them on demand. Oversized items stay as text labels.
+  if (!m.media && !m.mediaKind) return '';
+  const kind0 = m.mediaKind || 'image';
+  if (!m.media && m.fileSize) {
+    const cap = kind0 === 'image' ? 3145728 : 16777216;
+    if (m.fileSize > cap) return '';
+  }
   const url = mediaUrl(jid, m.id);
   const caption = captionOf(m);
   const kind = m.mediaKind || 'image';
@@ -208,7 +216,7 @@ function reactionsHtml(m) {
 }
 
 function bubble(m, jid) {
-  const hasMedia = !!m.media;
+  const hasMedia = !!m.media || !!m.mediaKind;
   const media = mediaHtml(m, jid);
   const shown = hasMedia
     ? (m.mediaKind === 'document' || m.mediaKind === 'audio' ? '' : captionOf(m))
