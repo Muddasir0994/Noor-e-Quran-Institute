@@ -384,22 +384,21 @@ export function listContacts(): { id: string; name: string }[] {
   const out: { id: string; name: string }[] = [];
   for (const [pn, ids] of clusters) {
     let saved = '', push = '', chatName = '', statusName = '';
-    let hasChat = false;
+    let hasMessages = false;
     for (const id of ids) {
       const ct = contacts.get(id);
       if (ct?.name && !saved) saved = ct.name;
       if (ct?.notify && !push) push = ct.notify;
       const ch = chats.get(id);
-      if (ch) {
-        hasChat = true;
-        if (ch.name && ch.name !== id.split('@')[0] && !chatName) chatName = ch.name;
-      }
+      if (ch?.name && ch.name !== id.split('@')[0] && !chatName) chatName = ch.name;
+      if ((messages.get(id)?.length ?? 0) > 0) hasMessages = true;
       if (!statusName && statusNames.get(id)) statusName = statusNames.get(id)!;
     }
     const name = saved || push || chatName || statusName;
-    // A cluster with no name anywhere and no chat is an incidental record
-    // (a group participant or channel viewer), not a contact: skip it.
-    if (!name && !hasChat) continue;
+    // A cluster with no name anywhere and not a single exchanged message is
+    // an empty shell (history sync creates chat records for group
+    // participants and channel viewers), not a contact: skip it.
+    if (!name && !hasMessages) continue;
     out.push({ id: pn, name: name || pn.split('@')[0] });
   }
   // Named people first (alphabetical); number-only entries last, so the cap
