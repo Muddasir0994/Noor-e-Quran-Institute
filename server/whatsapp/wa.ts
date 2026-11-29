@@ -365,20 +365,42 @@ function personName(pn: string): string {
 // chat with. Groups, broadcasts and newsletters are not people, so they are
 // left out; @lid entries are folded into their phone number when known.
 export function listContacts(): { id: string; name: string }[] {
-  const ids = new Set<string>();
-  // Address-book entries count only when WhatsApp gave them a name. The map
-  // also holds thousands of nameless records for group participants and
-  // channel followers who are not contacts at all; listing them floods the
-  // tab with bare numbers and pushes real people past the cap.
-  for (const [id, c] of contacts) {
-    if (isDirectJid(id) && (c.name || c.notify)) ids.add(toPn(id));
-  }
-  // Everyone with a 1-to-1 chat counts, named or not.
-  for (const c of chats.values()) if (isDirectJid(c.id)) ids.add(toPn(c.id));
+  // Cluster every identifier that belongs to one person: a phone-number jid
+  // and its @lid form are the same person once Baileys reports the pairing,
+  // and a person's name may be recorded under either form, so the best name
+  // is gathered across the whole cluster.
+  const clusters = new Map<string, Set<string>>();
+  const addId = (id: string) => {
+    if (!isDirectJid(id)) return;
+    const pn = toPn(id);
+    let set = clusters.get(pn);
+    if (!set) { set = new Set(); clusters.set(pn, set); }
+    set.add(id);
+    set.add(pn);
+  };
+  for (const id of contacts.keys()) addId(id);
+  for (const c of chats.values()) addId(c.id);
+
   const out: { id: string; name: string }[] = [];
-  for (const id of ids) {
-    const name = personName(id);
-    if (name) out.push({ id, name });
+  for (const [pn, ids] of clusters) {
+    let saved = '', push = '', chatName = '', statusName = '';
+    let hasChat = false;
+    for (const id of ids) {
+      const ct = contacts.get(id);
+      if (ct?.name && !saved) saved = ct.name;
+      if (ct?.notify && !push) push = ct.notify;
+      const ch = chats.get(id);
+      if (ch) {
+        hasChat = true;
+        if (ch.name && ch.name !== id.split('@')[0] && !chatName) chatName = ch.name;
+      }
+      if (!statusName && statusNames.get(id)) statusName = statusNames.get(id)!;
+    }
+    const name = saved || push || chatName || statusName;
+    // A cluster with no name anywhere and no chat is an incidental record
+    // (a group participant or channel viewer), not a contact: skip it.
+    if (!name && !hasChat) continue;
+    out.push({ id: pn, name: name || pn.split('@')[0] });
   }
   // Named people first (alphabetical); number-only entries last, so the cap
   // can never cut the real contacts.
