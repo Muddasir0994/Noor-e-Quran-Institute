@@ -152,6 +152,14 @@ whatsappRouter.get('/api/profile', async (req: Request, res: Response) => {
   catch (e: any) { res.status(500).json({ error: e.message || 'profile failed' }); }
 });
 whatsappRouter.get('/api/messages/:jid', (req: Request, res: Response) => res.json(wa.getMessages(req.params.jid)));
+// Resolve a channel invite code (whatsapp.com/channel/<code>) to its
+// newsletter jid + metadata, so channel posts can be targeted.
+whatsappRouter.get('/api/newsletter', async (req: Request, res: Response) => {
+  const code = String(req.query.code || '');
+  if (!code) return res.status(400).json({ error: 'code required' });
+  try { res.json(await wa.getNewsletterByInvite(code)); }
+  catch (e: any) { res.status(500).json({ error: e.message || 'newsletter lookup failed' }); }
+});
 whatsappRouter.post('/api/send', async (req: Request, res: Response) => {
   try {
     const { jid, text, quotedId, quotedText, quotedSender, quotedFromMe } = req.body || {};

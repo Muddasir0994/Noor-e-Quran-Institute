@@ -689,6 +689,17 @@ export async function getAvatarUrl(jid: string, size: 'preview' | 'image' = 'pre
   return url;
 }
 
+// Resolve a WhatsApp Channel (newsletter) invite code to its metadata:
+// jid, name, owner and this account's role (OWNER/ADMIN/SUBSCRIBER/GUEST).
+// Channels never appear in the synced chat list unless followed, so this is
+// how the panel reaches a channel the user owns (v11.2, for channel posts).
+export async function getNewsletterByInvite(code: string): Promise<any> {
+  if (!sock || state.status !== 'connected') throw new Error('not connected');
+  const md = await sock.newsletterMetadata('invite', String(code).trim());
+  if (!md) throw new Error('channel not found');
+  return md;
+}
+
 // What WhatsApp Web shows when the chat header is clicked: name, about text,
 // and for groups the member count and description.
 export async function getProfile(jid: string): Promise<ProfileInfo> {
