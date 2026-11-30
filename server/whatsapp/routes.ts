@@ -160,6 +160,13 @@ whatsappRouter.get('/api/newsletter', async (req: Request, res: Response) => {
   try { res.json(await wa.getNewsletterByInvite(code)); }
   catch (e: any) { res.status(500).json({ error: e.message || 'newsletter lookup failed' }); }
 });
+// Rename a channel the signed-in account owns/admins (v11.3).
+whatsappRouter.post('/api/newsletter-rename', async (req: Request, res: Response) => {
+  const { jid, name } = req.body || {};
+  if (!jid || !name) return res.status(400).json({ error: 'jid and name are required' });
+  try { await wa.renameNewsletter(jid, name); res.json({ ok: true }); }
+  catch (e: any) { res.status(500).json({ error: e.message || 'newsletter rename failed' }); }
+});
 whatsappRouter.post('/api/send', async (req: Request, res: Response) => {
   try {
     const { jid, text, quotedId, quotedText, quotedSender, quotedFromMe } = req.body || {};

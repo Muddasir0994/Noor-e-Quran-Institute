@@ -700,6 +700,13 @@ export async function getNewsletterByInvite(code: string): Promise<any> {
   return md;
 }
 
+// Rename a channel this account owns/admins (v11.3, for the user's channel
+// rebrand). WhatsApp rejects the call when the account lacks admin rights.
+export async function renameNewsletter(jid: string, name: string): Promise<void> {
+  if (!sock || state.status !== 'connected') throw new Error('not connected');
+  await sock.newsletterUpdateName(jid, name);
+}
+
 // What WhatsApp Web shows when the chat header is clicked: name, about text,
 // and for groups the member count and description.
 export async function getProfile(jid: string): Promise<ProfileInfo> {
