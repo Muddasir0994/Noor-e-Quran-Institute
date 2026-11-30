@@ -4,65 +4,82 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WhatsApp Panel</title>
-<link rel="stylesheet" href="style.css?v=9">
+<link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
 <div id="app">
   <aside id="sidebar" aria-label="Chats">
-    <header class="side-head">
-      <span id="meavatar" class="avatar me-avatar" aria-hidden="true">W</span>
-      <div class="me-stack">
-        <div id="mename" class="title">WhatsApp Panel</div>
-        <div id="status" class="status" role="status" aria-live="polite">Starting…</div>
+    <nav class="rail" aria-label="Sections">
+      <div class="tabs" role="group" aria-label="Chat lists">
+        <button id="tab-chats" type="button" class="tab active" aria-pressed="true" aria-controls="chatlist" title="Chats"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg></button>
+        <button id="tab-updates" type="button" class="tab" aria-pressed="false" aria-controls="statuslist" title="Updates"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 3.07A6.93 6.93 0 0 1 18.93 12h-2.76A4.18 4.18 0 0 0 12 7.83zm0 13.86A6.93 6.93 0 0 1 5.07 12h2.76A4.18 4.18 0 0 0 12 16.17zM12 9.6a2.4 2.4 0 1 1-2.4 2.4A2.4 2.4 0 0 1 12 9.6z"/></svg></button>
+        <button id="tab-contacts" type="button" class="tab" aria-pressed="false" aria-controls="contactlist" title="Contacts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg></button>
       </div>
-      <div class="head-actions">
-        <button id="btn-backups" type="button" title="Backups">Backups</button>
-        <a class="btnlike" href="logout-panel">Lock</a>
+      <div class="rail-bottom">
+        <button id="btn-backups" type="button" class="rail-btn" title="Backups" aria-label="Backups"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg></button>
+        <a class="rail-btn btnlike" href="logout-panel" title="Lock panel" aria-label="Lock panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg></a>
       </div>
-    </header>
-    <div id="qrbox" hidden>
-      <p>Scan with your WhatsApp: <b>Linked devices &gt; Link a device</b></p>
-      <img id="qrimg" alt="QR code to link this device">
-    </div>
-    <div class="search-wrap">
-      <label class="sr-only" for="search">Search chats and contacts</label>
-      <input id="search" type="search" placeholder="Search chats" autocomplete="off">
-    </div>
-    <div class="tabs" role="group" aria-label="Chat lists">
-      <button id="tab-chats" type="button" class="tab active" aria-pressed="true" aria-controls="chatlist">Chats</button>
-      <button id="tab-contacts" type="button" class="tab" aria-pressed="false" aria-controls="contactlist">Contacts</button>
-      <button id="tab-updates" type="button" class="tab" aria-pressed="false" aria-controls="statuslist">Updates</button>
-    </div>
-    <div id="chatlist"></div>
-    <div id="contactlist" hidden></div>
-    <div id="statuslist" hidden></div>
-    <div id="statuspost" hidden>
-      <h2 class="statuspost-title" id="statuspost-title">Post a status</h2>
-      <label class="sr-only" for="statustext">Status text</label>
-      <textarea id="statustext" rows="2" maxlength="700" placeholder="Type a status…" aria-describedby="statuspost-msg"></textarea>
-      <input type="file" id="statusfile" accept="image/*" hidden>
-      <div class="statuspost-actions">
-        <button type="button" id="btn-status-image">Add image</button>
-        <button type="button" id="btn-status-clear" hidden>Remove image</button>
-        <button type="button" id="btn-status-post" class="primary">Post status</button>
+    </nav>
+    <div class="side-main">
+      <header class="side-head">
+        <span id="meavatar" class="avatar me-avatar" aria-hidden="true">W</span>
+        <div class="me-stack">
+          <div id="mename" class="title">WhatsApp Panel</div>
+          <div id="status" class="status" role="status" aria-live="polite">Starting…</div>
+        </div>
+      </header>
+      <div id="qrbox" hidden>
+        <p>Scan with your WhatsApp: <b>Linked devices &gt; Link a device</b></p>
+        <img id="qrimg" alt="QR code to link this device">
       </div>
-      <p id="statuspick" class="muted" hidden></p>
-      <p id="statuspost-msg" class="muted" role="status" aria-live="polite"></p>
+      <div class="search-wrap">
+        <svg class="search-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
+        <label class="sr-only" for="search">Search chats and contacts</label>
+        <input id="search" type="search" placeholder="Search chats" autocomplete="off">
+      </div>
+      <div class="chips" role="group" aria-label="Filter chats">
+        <button id="chip-all" type="button" class="chip active" aria-pressed="true">All</button>
+        <button id="chip-unread" type="button" class="chip" aria-pressed="false">Unread</button>
+        <button id="chip-groups" type="button" class="chip" aria-pressed="false">Groups</button>
+      </div>
+      <div id="chatlist"></div>
+      <div id="contactlist" hidden></div>
+      <div id="statuslist" hidden></div>
+      <div id="statuspost" hidden>
+        <h2 class="statuspost-title" id="statuspost-title">Post a status</h2>
+        <label class="sr-only" for="statustext">Status text</label>
+        <textarea id="statustext" rows="2" maxlength="700" placeholder="Type a status…" aria-describedby="statuspost-msg"></textarea>
+        <input type="file" id="statusfile" accept="image/*" hidden>
+        <div class="statuspost-actions">
+          <button type="button" id="btn-status-image">Add image</button>
+          <button type="button" id="btn-status-clear" hidden>Remove image</button>
+          <button type="button" id="btn-status-post" class="primary">Post status</button>
+        </div>
+        <p id="statuspick" class="muted" hidden></p>
+        <p id="statuspost-msg" class="muted" role="status" aria-live="polite"></p>
+      </div>
+      <footer class="side-foot">
+        <button id="btn-wa-logout" type="button" class="danger" hidden>Disconnect WhatsApp</button>
+      </footer>
     </div>
-    <footer class="side-foot">
-      <button id="btn-wa-logout" type="button" class="danger" hidden>Disconnect WhatsApp</button>
-    </footer>
+    <button id="fab-new" type="button" class="fab" title="New chat" aria-label="New chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-9 9H7V9h4V5h2v4h4v2h-4v4h-2v-4z"/></svg></button>
+    <nav id="bottomnav" aria-label="Sections">
+      <button id="nav-chats" type="button" class="nav-btn active"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg><span>Chats</span></button>
+      <button id="nav-updates" type="button" class="nav-btn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 3.07A6.93 6.93 0 0 1 18.93 12h-2.76A4.18 4.18 0 0 0 12 7.83zm0 13.86A6.93 6.93 0 0 1 5.07 12h2.76A4.18 4.18 0 0 0 12 16.17zM12 9.6a2.4 2.4 0 1 1-2.4 2.4A2.4 2.4 0 0 1 12 9.6z"/></svg><span>Updates</span></button>
+      <button id="nav-contacts" type="button" class="nav-btn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg><span>Contacts</span></button>
+      <button id="nav-backups" type="button" class="nav-btn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg><span>Backups</span></button>
+    </nav>
   </aside>
 
   <main id="main">
     <div id="empty" class="empty"><div class="empty-state"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg><p>Pick a chat from the list to start messaging.</p></div></div>
     <div id="chatview" hidden>
       <header class="chat-head">
-        <button id="btn-back" type="button" title="Back" aria-label="Back to chat list">&#8249;</button>
+        <button id="btn-back" type="button" title="Back" aria-label="Back to chat list"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg></button>
         <button id="btn-profile" type="button" class="profile-open" aria-haspopup="dialog" aria-label="Show contact profile">
           <span id="chatavatar" class="avatar" aria-hidden="true"></span><span id="chatname"></span>
         </button>
-        <button id="btn-chat-search" type="button" class="icon-btn chat-tool" aria-label="Search in this chat" title="Search in chat" aria-expanded="false" aria-controls="chatsearch">&#128269;</button>
+        <button id="btn-chat-search" type="button" class="icon-btn chat-tool" aria-label="Search in this chat" title="Search in chat" aria-expanded="false" aria-controls="chatsearch"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg></button>
       </header>
       <div id="chatsearch" class="chatsearch" hidden>
         <label class="sr-only" for="msgsearch">Search in this chat</label>
@@ -71,7 +88,7 @@
         <button id="btn-close-search" type="button" class="icon-btn" aria-label="Close chat search">&#215;</button>
       </div>
       <div id="messages" role="log" aria-live="polite" aria-label="Messages"></div>
-      <button id="btn-scrolldown" type="button" class="scrolldown" aria-label="Scroll to latest messages" title="Latest messages" hidden>&#8595;</button>
+      <button id="btn-scrolldown" type="button" class="scrolldown" aria-label="Scroll to latest messages" title="Latest messages" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></button>
       <form id="composer">
         <div id="replybar" class="replybar" hidden>
           <div class="reply-text">
@@ -90,10 +107,10 @@
         </div>
         <div class="composer-row">
           <input type="file" id="attachinput" hidden>
-          <button type="button" id="btn-attach" class="composer-btn" aria-label="Attach a photo, video or document" title="Attach">&#128206;</button>
+          <button type="button" id="btn-attach" class="composer-btn" aria-label="Attach a photo, video or document" title="Attach"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M21 12.5l-8.5 8.5a5.5 5.5 0 0 1-7.78-7.78L13 4.94a3.67 3.67 0 0 1 5.18 5.18l-8.2 8.2a1.83 1.83 0 0 1-2.59-2.59l7.49-7.48"/></svg></button>
           <label class="sr-only" for="msginput">Message</label>
           <input id="msginput" type="text" placeholder="Type a message" autocomplete="off">
-          <button type="button" id="btn-mic" class="composer-btn" aria-label="Record a voice message" title="Record a voice message" aria-pressed="false">&#127908;</button>
+          <button type="button" id="btn-mic" class="composer-btn" aria-label="Record a voice message" title="Record a voice message" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg></button>
           <button type="submit" id="btn-send" title="Send" aria-label="Send message"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.4 20.4l17.8-7.5c.8-.35.8-1.45 0-1.8L3.4 3.6c-.66-.29-1.4.2-1.4.91L2 9.12c0 .5.37.93.87.99L17 12 2.87 13.88c-.5.07-.87.5-.87 1L2 19.5c0 .7.73 1.2 1.4.9z"/></svg></button>
         </div>
         <p id="attach-error" class="error" role="alert" hidden></p>
@@ -133,6 +150,6 @@
 <div id="live" class="sr-only" role="status" aria-live="polite"></div>
 
 <script src="socket.io/socket.io.js"></script>
-<script src="app.js?v=9"></script>
+<script src="app.js?v=10"></script>
 </body>
 </html>

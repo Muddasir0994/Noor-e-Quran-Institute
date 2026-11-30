@@ -135,9 +135,12 @@ function skeletonHtml(n) {
   return out;
 }
 
+let chatFilter = 'all';
 function renderChats() {
   const q = searchValue();
-  const list = allChats.filter(c => !q || (c.name || '').toLowerCase().includes(q) || c.id.includes(q));
+  let list = allChats.filter(c => !q || (c.name || '').toLowerCase().includes(q) || c.id.includes(q));
+  if (chatFilter === 'unread') list = list.filter(c => (c.unreadCount || 0) > 0);
+  if (chatFilter === 'groups') list = list.filter(c => String(c.id).endsWith('@g.us'));
   const box = $('chatlist');
   if (!box) return;
   box.innerHTML = list.map(c => chatRow(c, {
@@ -862,3 +865,56 @@ socket.on('message', ({ jid, update }) => {
   loadContacts();
 })();
 setInterval(() => { if ($('qrbox') && !$('qrbox').hidden) refreshQr(); }, 20000);
+
+// ---- v10: filter chips + mobile bottom nav + new-chat FAB ----
+function syncBottomNav() {
+  const map = { 'tab-chats': 'nav-chats', 'tab-contacts': 'nav-contacts', 'tab-updates': 'nav-updates' };
+  for (const [tabId, navId] of Object.entries(map)) {
+    const tab = $(tabId); const nav = $(navId);
+    if (tab && nav) nav.classList.toggle('active', tab.classList.contains('active'));
+  }
+}
+for (const [chipId, f] of [['chip-all', 'all'], ['chip-unread', 'unread'], ['chip-groups', 'groups']]) {
+  const el = $(chipId);
+  if (el) el.addEventListener('click', () => {
+    chatFilter = f;
+    for (const [id2] of [['chip-all'], ['chip-unread'], ['chip-groups']]) {
+      const e2 = $(id2);
+      if (e2) { const on = id2 === chipId; e2.classList.toggle('active', on); e2.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+    }
+    renderChats();
+  });
+}
+for (const [navId, tabId] of [['nav-chats', 'tab-chats'], ['nav-contacts', 'tab-contacts'], ['nav-updates', 'tab-updates']]) {
+  const nav = $(navId);
+  if (nav) nav.addEventListener('click', () => { const t = $(tabId); if (t) t.click(); syncBottomNav(); });
+}
+{ const nb = $('nav-backups'); if (nb) nb.addEventListener('click', () => { const b = $('btn-backups'); if (b) b.click(); }); }
+{ const fab = $('fab-new'); if (fab) fab.addEventListener('click', () => { const t = $('tab-contacts'); if (t) t.click(); syncBottomNav(); }); }
+for (const t of ['tab-chats', 'tab-contacts', 'tab-updates']) { const el = $(t); if (el) el.addEventListener('click', syncBottomNav); }
+syncBottomNav();
+
+// Touch devices: long-press a message to reveal its reply/react actions,
+// like WhatsApp. A tap anywhere else hides them again.
+{ const box = $('messages');
+  if (box) {
+    let lpTimer = null;
+    const clearLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+    box.addEventListener('touchstart', (e) => {
+      const m = e.target.closest('.msg');
+      if (!m) return;
+      clearLp();
+      lpTimer = setTimeout(() => {
+        for (const el of box.querySelectorAll('.msg.show-actions')) el.classList.remove('show-actions');
+        m.classList.add('show-actions');
+      }, 450);
+    }, { passive: true });
+    box.addEventListener('touchend', clearLp);
+    box.addEventListener('touchmove', clearLp, { passive: true });
+    box.addEventListener('click', (e) => {
+      if (!e.target.closest('.bubble-actions') && !e.target.closest('.emoji-row')) {
+        for (const el of box.querySelectorAll('.msg.show-actions')) el.classList.remove('show-actions');
+      }
+    });
+  }
+}
