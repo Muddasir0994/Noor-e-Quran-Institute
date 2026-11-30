@@ -16,7 +16,7 @@ import {
   downloadMediaMessage,
 } from '@whiskeysockets/baileys';
 import { AUTH_DIR, WA_DATA_DIR, makeBackup, backupSoon, registerStateProvider, getStateProvider } from './backup';
-import { isSupabaseConfigured, kvGet, kvSet, kvDelete, kvList } from './store';
+import { isSupabaseConfigured, kvGet, kvSet, kvDelete, kvList, kvListPaged } from './store';
 
 const MAX_PER_CHAT = 300;
 
@@ -809,6 +809,13 @@ async function useSupabaseAuthState(): Promise<{ state: any; saveCreds: () => Pr
   };
 }
 
+// v11 sharded-store write caches (see the provider below): the last JSON
+// written per chat shard and for the meta row, so unchanged chats are never
+// rewritten.
+const storeShardCache = new Map<string, string>();
+let storeMetaCache: string | null = null;
+let legacyStoreDropped = false;
+
 function registerSupabaseProvider(): void {
   registerStateProvider({
     async snapshotAuth() {
@@ -820,13 +827,76 @@ function registerSupabaseProvider(): void {
       for (const row of await kvList('auth:file:')) await kvDelete(row.key);
       for (const [name, content] of Object.entries(files)) await kvSet(`auth:file:${name}`, content);
     },
+    // Sharded store (v11): the store used to be ONE giant jsonb row
+    // ('store:messages') rewritten in full on every change. At 300 chats x
+    // 300 messages that multi-MB write, repeated constantly, kept knocking
+    // the free Supabase project over (Cloudflare 522, panel stuck in error).
+    // Now: one row per chat ('store:msg:<jid>') plus one meta row
+    // ('store:meta'). Writes skip chats whose content did not change, so a
+    // busy minute costs a few KB instead of the whole store. Reads page
+    // through the shards. The legacy row is read once as the migration
+    // source and deleted after the first successful sharded write.
     async readStore() {
-      const v = await kvGet('store:messages');
-      return v == null ? null : JSON.stringify(v);
+      const byJid: Record<string, any> = {};
+      let offset = 0;
+      const PAGE = 40;
+      for (;;) {
+        const rows = await kvListPaged('store:msg:', offset, PAGE);
+        for (const row of rows) byJid[row.key.slice('store:msg:'.length)] = (row.value && row.value.messages) || [];
+        if (rows.length < PAGE) break;
+        offset += PAGE;
+      }
+      const meta = await kvGet('store:meta');
+      if (!meta && Object.keys(byJid).length === 0) {
+        const legacy = await kvGet('store:messages');
+        return legacy == null ? null : JSON.stringify(legacy);
+      }
+      for (const [jid, arr] of Object.entries(byJid)) storeShardCache.set(jid, JSON.stringify(arr));
+      if (meta) storeMetaCache = JSON.stringify(meta);
+      return JSON.stringify({ ...(meta || {}), messages: byJid });
     },
     async writeStore(content) {
-      if (content == null) await kvDelete('store:messages');
-      else await kvSet('store:messages', JSON.parse(content));
+      if (content == null) {
+        let offset = 0;
+        const keys: string[] = [];
+        for (;;) {
+          const rows = await kvListPaged('store:msg:', offset, 100);
+          keys.push(...rows.map(r => r.key));
+          if (rows.length < 100) break;
+          offset += 100;
+        }
+        for (const k of keys) await kvDelete(k);
+        await kvDelete('store:meta');
+        await kvDelete('store:messages');
+        storeShardCache.clear();
+        storeMetaCache = null;
+        return;
+      }
+      const parsed = JSON.parse(content);
+      const byJid: Record<string, any> = parsed.messages || {};
+      const meta: Record<string, any> = { ...parsed };
+      delete meta.messages;
+      const writes: Array<Promise<void>> = [];
+      const metaJson = JSON.stringify(meta);
+      if (metaJson !== storeMetaCache) {
+        writes.push(kvSet('store:meta', meta).then(() => { storeMetaCache = metaJson; }));
+      }
+      const seen = new Set<string>();
+      for (const [jid, arr] of Object.entries(byJid)) {
+        seen.add(jid);
+        const j = JSON.stringify(arr);
+        if (storeShardCache.get(jid) !== j) {
+          writes.push(kvSet(`store:msg:${jid}`, { messages: arr }).then(() => { storeShardCache.set(jid, j); }));
+        }
+      }
+      for (const jid of [...storeShardCache.keys()]) {
+        if (!seen.has(jid)) writes.push(kvDelete(`store:msg:${jid}`).then(() => { storeShardCache.delete(jid); }));
+      }
+      await Promise.all(writes);
+      if (!legacyStoreDropped) {
+        legacyStoreDropped = true;
+        kvDelete('store:messages').catch(() => { /* already gone */ });
+      }
     },
   });
 }

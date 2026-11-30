@@ -64,3 +64,18 @@ export async function kvList(prefix: string): Promise<Array<{ key: string; value
     `${TABLE}?key=like.${encodeURIComponent(prefix + '*')}&select=key,value&order=key.asc`);
   return Array.isArray(rows) ? rows : [];
 }
+
+// Paged variant: keeps every response small even when a prefix covers a lot
+// of data (the sharded message store is hundreds of rows).
+export async function kvListPaged(prefix: string, offset: number, limit: number): Promise<Array<{ key: string; value: any }>> {
+  const rows = await rest(
+    `${TABLE}?key=like.${encodeURIComponent(prefix + '*')}&select=key,value&order=key.asc&limit=${limit}&offset=${offset}`);
+  return Array.isArray(rows) ? rows : [];
+}
+
+// Keys only (no values): for listing names without pulling large payloads.
+export async function kvListKeys(prefix: string): Promise<string[]> {
+  const rows = await rest(
+    `${TABLE}?key=like.${encodeURIComponent(prefix + '*')}&select=key&order=key.asc`);
+  return Array.isArray(rows) ? rows.map((r: any) => r.key) : [];
+}

@@ -8,6 +8,8 @@
 import fs from 'fs';
 import path from 'path';
 import { isSupabaseConfigured, kvGet, kvSet, kvDelete, kvList } from './store';
+// Backup listing reads small 'backupmeta:' rows (v11) instead of pulling
+// every backup's full payload just to show its name and date.
 
 export const WA_DATA_DIR = process.env.WA_DATA_DIR || path.join(process.cwd(), 'data', 'whatsapp');
 export const AUTH_DIR = path.join(WA_DATA_DIR, 'auth');
@@ -96,6 +98,7 @@ export async function makeBackup(reason: string = 'manual'): Promise<string | nu
   try { writeDiskBackup(name, rec); } catch (e: any) { console.error('[whatsapp] disk backup failed:', e.message); }
   if (isSupabaseConfigured()) {
     try { await kvSet(`backup:${name}`, rec); } catch (e: any) { console.error('[whatsapp] supabase backup failed:', e.message); }
+    try { await kvSet(`backupmeta:${name}`, { createdAt: rec.createdAt, reason: rec.reason }); } catch { /* listing falls back */ }
   }
   await prune();
   return name;
@@ -113,10 +116,20 @@ export async function listBackups(): Promise<BackupInfo[]> {
   }
   if (isSupabaseConfigured()) {
     try {
-      for (const row of await kvList('backup:')) {
-        const name = row.key.slice('backup:'.length);
-        const v: any = row.value || {};
-        if (!byName.has(name)) byName.set(name, { name, createdAt: v.createdAt || null, reason: v.reason || null });
+      const metas = await kvList('backupmeta:');
+      if (metas.length) {
+        for (const row of metas) {
+          const name = row.key.slice('backupmeta:'.length);
+          const v: any = row.value || {};
+          if (!byName.has(name)) byName.set(name, { name, createdAt: v.createdAt || null, reason: v.reason || null });
+        }
+      } else {
+        // Legacy backups (written before meta rows existed): one heavy pass.
+        for (const row of await kvList('backup:')) {
+          const name = row.key.slice('backup:'.length);
+          const v: any = row.value || {};
+          if (!byName.has(name)) byName.set(name, { name, createdAt: v.createdAt || null, reason: v.reason || null });
+        }
       }
     } catch (e: any) { console.error('[whatsapp] supabase backup list failed:', e.message); }
   }
@@ -137,7 +150,7 @@ async function prune(): Promise<void> {
   const all = await listBackups();
   for (const old of all.slice(KEEP)) {
     fs.rmSync(path.join(BACKUP_DIR, old.name), { recursive: true, force: true });
-    if (isSupabaseConfigured()) { try { await kvDelete(`backup:${old.name}`); } catch { /* ignore */ } }
+    if (isSupabaseConfigured()) { try { await kvDelete(`backup:${old.name}`); await kvDelete(`backupmeta:${old.name}`); } catch { /* ignore */ } }
   }
 }
 
