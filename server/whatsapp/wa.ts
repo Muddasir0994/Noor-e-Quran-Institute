@@ -1160,23 +1160,29 @@ export async function logout(): Promise<void> {
 // Boot (and reboot) with retries: a brief storage/database outage must not
 // strand the panel in its error state (seen live 2026-11-30: a transient
 // Supabase 522 left the panel dead until a manual redeploy). loadStore +
-// connect are retried every 30s until the socket exists; later drops are
-// handled by the connection.update close handler, which routes through here
-// too. loadStore is idempotent, so re-entry is safe.
+// connect retry until the socket exists; later drops are handled by the
+// connection.update close handler, which routes through here too.
+// loadStore is idempotent, so re-entry is safe.
+// Backoff (v11.1): 30s, 60s, 120s, 240s, then every 300s. Hammering a
+// database that is already IO-throttled (the 2026-11-30 disk-IO-budget
+// incident) only keeps it exhausted; backing off lets it recover, and the
+// boot lands on its own when it does.
 let bootInProgress = false;
 export async function bootWithRetry(): Promise<void> {
   if (bootInProgress) return;
   bootInProgress = true;
   try {
+    let delay = 30000;
     for (;;) {
       try {
         await loadStore();
         await connect();
         return;
       } catch (e: any) {
-        console.error('[whatsapp] start failed, retrying in 30s:', e.message);
+        console.error(`[whatsapp] start failed, retrying in ${Math.round(delay / 1000)}s:`, e.message);
         setState({ status: 'error', lastError: e.message });
-        await new Promise(r => setTimeout(r, 30000));
+        await new Promise(r => setTimeout(r, delay));
+        delay = Math.min(delay * 2, 300000);
       }
     }
   } finally {
