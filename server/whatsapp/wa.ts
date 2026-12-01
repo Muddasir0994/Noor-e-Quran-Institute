@@ -981,13 +981,26 @@ async function connect(): Promise<void> {
   // version it got a QR immediately — same machine, same code). Read the
   // live version from web.whatsapp.com/sw.js instead, and fall back to
   // the last known-good version rather than Baileys' stale bundled one.
+  // v11.10: fetchLatestWaWebVersion() returns the STALE bundled Baileys
+  // version [2,3000,1043857760] (with isLatest:false) whenever its sw.js
+  // fetch fails — and v11.7 accepted it blindly. That is exactly what
+  // happened 2026-12-01 20:49:31: the boot used 1043857760, WhatsApp
+  // answered 405, and the v11.6 auto-repair then DELETED all 74 auth rows
+  // as "logged out". So: accept the fetched version ONLY when Baileys says
+  // it is latest AND it is newer than the fallback floor; otherwise keep
+  // the fallback. Never again let a failed fetch silently downgrade the
+  // version and wipe a good session.
   let version: any = [2, 3000, 1056665813];
   try {
     const latest: any = await Promise.race([
       fetchLatestWaWebVersion(),
       new Promise((_, reject) => setTimeout(() => reject(new Error('version fetch timeout')), 10000)),
     ]);
-    if (latest && Array.isArray(latest.version)) version = latest.version;
+    if (latest && latest.isLatest && Array.isArray(latest.version) && latest.version[2] > version[2]) {
+      version = latest.version;
+    } else {
+      console.log('[whatsapp] WA version fetch not latest, keeping fallback:', JSON.stringify(version));
+    }
   } catch { /* keep the fallback version */ }
   console.log('[whatsapp] WA version:', JSON.stringify(version));
 
