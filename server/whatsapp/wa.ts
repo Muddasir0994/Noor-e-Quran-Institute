@@ -313,7 +313,11 @@ function sweepMediaBackfill(): void {
     }
   }
   pending.sort((a, b) => b.item.ts - a.item.ts);
-  for (const { jid, item } of pending.slice(0, 400)) {
+  // v11.8: was 400 — 400 concurrent media downloads hold their buffers in
+  // memory at once; on the 512 MB free instance that helped tip the heap
+  // over after a fresh connect. 100 is plenty (oldest pending are dropped
+  // from this sweep and picked up on the next reconnect).
+  for (const { jid, item } of pending.slice(0, 100)) {
     queueMedia(jid, reviveMediaRaw(item.mediaRaw), (stored) => {
       if (stored) applyStoredMedia(jid, item.id, stored);
     });
@@ -980,7 +984,13 @@ async function connect(): Promise<void> {
     auth: authState,
     logger: pino({ level: 'silent' }),
     browser: ['WhatsApp Panel', 'Chrome', '1.0.0'],
-    syncFullHistory: true,
+    syncFullHistory: false, // v11.8: was true — on a fresh pairing Baileys
+    // then pulls the FULL history of every chat into memory. On the free
+    // 512 MB Render instance (Node heap ~256 MB) that OOMs ~40 s after
+    // connect and loops forever (proven live 2026-12-01 20:17-20:27 PKT:
+    // 5 crashes, "FATAL ERROR: JavaScript heap out of memory", SIGABRT).
+    // History already lives in the Supabase store (300 chats), and new
+    // messages arrive live, so a full re-pull is not needed.
     markOnlineOnConnect: false,
     connectTimeoutMs: 60000,
   });
