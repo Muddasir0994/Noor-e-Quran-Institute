@@ -60,6 +60,12 @@ export function getStateProvider(): StateProvider { return provider; }
 export interface BackupInfo { name: string; createdAt: string | null; reason: string | null }
 export interface BackupRecord { createdAt: string; reason: string; auth: Record<string, string>; messages: string | null }
 
+// v11.9: timestamp of the last completed backup (see makeBackup guard).
+// Starts at boot time so the first post-boot 'connected' backup is also
+// skipped: right after a restart the store is at its largest and the
+// flood is running, the worst moment for a whole-store read.
+let lastBackupAt = Date.now();
+
 function stamp(): string {
   return new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 }
@@ -90,6 +96,11 @@ function readDiskBackup(name: string): BackupRecord | null {
 }
 
 export async function makeBackup(reason: string = 'manual'): Promise<string | null> {
+  // v11.9: 'connected'/'creds' backups each read the WHOLE store and write
+  // it back as one giant row. During the 2026-12-01 crash loop that ran
+  // every ~2 min and helped OOM the 512 MB instance. At most one such
+  // backup per 30 min; manual/auto (6-hourly) backups are unaffected.
+  if ((reason === 'connected' || reason === 'creds') && Date.now() - lastBackupAt < 30 * 60 * 1000) return null;
   const auth = await provider.snapshotAuth();
   const messages = await provider.readStore();
   if (!Object.keys(auth).length && messages == null) return null;
@@ -101,6 +112,7 @@ export async function makeBackup(reason: string = 'manual'): Promise<string | nu
     try { await kvSet(`backupmeta:${name}`, { createdAt: rec.createdAt, reason: rec.reason }); } catch { /* listing falls back */ }
   }
   await prune();
+  lastBackupAt = Date.now();
   return name;
 }
 

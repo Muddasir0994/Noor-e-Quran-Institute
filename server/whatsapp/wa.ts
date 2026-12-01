@@ -18,7 +18,10 @@ import {
 import { AUTH_DIR, WA_DATA_DIR, makeBackup, backupSoon, registerStateProvider, getStateProvider } from './backup';
 import { isSupabaseConfigured, kvGet, kvSet, kvDelete, kvList, kvListPaged } from './store';
 
-const MAX_PER_CHAT = 300;
+const MAX_PER_CHAT = 120; // v11.9: was 300 — 300 chats x 300 msgs held in
+// memory plus a whole-store JSON stringify on every save OOMed the 512 MB
+// free instance (~67 s after each connect, 2026-12-01). 120 is plenty for
+// a panel view (WhatsApp Web pages ~50 at a time).
 
 export interface WaStatus { status: string; me: string | null; hasQr: boolean; lastError: string | null }
 export interface ChatItem { id: string; name?: string; unreadCount?: number; lastTime?: number; lastText?: string }
@@ -313,11 +316,9 @@ function sweepMediaBackfill(): void {
     }
   }
   pending.sort((a, b) => b.item.ts - a.item.ts);
-  // v11.8: was 400 — 400 concurrent media downloads hold their buffers in
-  // memory at once; on the 512 MB free instance that helped tip the heap
-  // over after a fresh connect. 100 is plenty (oldest pending are dropped
-  // from this sweep and picked up on the next reconnect).
-  for (const { jid, item } of pending.slice(0, 100)) {
+  // v11.9: was 100 — and the call site now delays this 60 s past connect
+  // so the backfill downloads do not compete with the post-connect flood.
+  for (const { jid, item } of pending.slice(0, 50)) {
     queueMedia(jid, reviveMediaRaw(item.mediaRaw), (stored) => {
       if (stored) applyStoredMedia(jid, item.id, stored);
     });
@@ -377,6 +378,15 @@ async function loadStore(): Promise<void> {
     const parsed = JSON.parse(raw);
     chats = new Map((parsed.chats || []).map((c: ChatItem) => [c.id, c]));
     messages = new Map(Object.entries(parsed.messages || {}));
+    // v11.9: trim the loaded store to the new cap — the saved store still
+    // holds up to 300/chat from before, and holding all of it plus a
+    // whole-store stringify on every save is what OOMed the instance.
+    for (const [jid, arr] of messages) {
+      if (Array.isArray(arr) && arr.length > MAX_PER_CHAT) {
+        arr.sort((a, b) => a.ts - b.ts);
+        messages.set(jid, arr.slice(-MAX_PER_CHAT));
+      }
+    }
     contacts = new Map(Object.entries(parsed.contacts || {}));
     lidToPn = new Map(Object.entries(parsed.lidToPn || {}));
     statuses = new Map(Object.entries(parsed.statuses || {}));
@@ -397,7 +407,9 @@ function saveStore(): void {
       statusNames: Object.fromEntries(statusNames),
     });
     getStateProvider().writeStore(content).catch((e: any) => console.error('[whatsapp] store save failed:', e.message));
-  }, 800);
+  }, 5000); // v11.9: was 800ms — during the post-connect message flood a
+  // whole-store stringify every 800ms kept the heap pinned at its limit.
+  // 5s still persists promptly while letting bursts coalesce.
   saveTimer.unref();
 }
 
@@ -1017,7 +1029,11 @@ async function connect(): Promise<void> {
       setState({ status: 'connected', me: mySock.user ? String(mySock.user.id).split(':')[0] : null, lastError: null });
       makeBackup('connected').catch(() => { /* ignore */ });
       ensureGroupNames().catch(() => { /* ignore */ });
-      sweepMediaBackfill();
+      // v11.9: was an immediate sweepMediaBackfill() — its downloads
+      // competed with the post-connect message flood for heap. Wait 60 s
+      // so the flood settles first.
+      const backfillTimer = setTimeout(() => sweepMediaBackfill(), 60000);
+      backfillTimer.unref();
     }
     if (connection === 'connecting') setState({ status: 'connecting' });
     if (connection === 'close') {
