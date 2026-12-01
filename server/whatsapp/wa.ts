@@ -328,6 +328,11 @@ let currentQr: string | null = null;
 // live 2026-12-01: socket went quiet ~04:48 with no close event, no error
 // and no reconnect for 7 hours).
 let statusSince = Date.now();
+// When the panel last entered a not-open stretch (reset only by a real
+// connection open, or by reaching the qr / logged_out states). A socket
+// flipping between connecting and reconnecting resets statusSince on every
+// flip, so the watchdog also needs this steadier clock (v11.5).
+let notOpenSince: number | null = null;
 
 const listeners = new Set<(type: string, payload: any) => void>();
 export function onEvent(fn: (type: string, payload: any) => void): () => void {
@@ -339,6 +344,13 @@ function emit(type: string, payload: any): void {
 }
 function setState(patch: Partial<WaStatus>): void {
   if (patch.status && patch.status !== state.status) statusSince = Date.now();
+  if (patch.status) {
+    if (patch.status === 'connected' || patch.status === 'qr' || patch.status === 'logged_out') {
+      notOpenSince = null;
+    } else if (notOpenSince === null) {
+      notOpenSince = Date.now();
+    }
+  }
   state = { ...state, ...patch, hasQr: !!currentQr };
   emit('status', getStatus());
 }
@@ -1188,7 +1200,15 @@ export async function sendStatus(input: StatusInput): Promise<void> {
 }
 
 export async function logout(): Promise<void> {
-  try { if (sock) await sock.logout(); } catch { /* ignore */ }
+  // End the old socket FIRST (v11.5): a still-cycling dead socket keeps
+  // firing creds.update, and its saveCreds writes the dead creds straight
+  // back into the store after restoreAuth({}) has cleared them — the fresh
+  // boot then loads the same dead session and no QR ever appears (seen
+  // live 2026-12-01: wa-logout returned ok but the 405 loop continued).
+  const old = sock;
+  sock = null;
+  try { old?.end(new Error('logout')); } catch { /* ignore */ }
+  try { old?.ws?.close(); } catch { /* ignore */ }
   try { await getStateProvider().restoreAuth({}); } catch { /* ignore */ }
   currentQr = null;
   setState({ status: 'logged_out', me: null });
@@ -1252,6 +1272,8 @@ function watchdogTick(): void {
   if (st === 'connecting' || st === 'reconnecting') {
     if (Date.now() - statusSince > 240000) {
       forceSocketRestart(`stuck in "${st}" for over 4 minutes`);
+    } else if (notOpenSince !== null && Date.now() - notOpenSince > 300000) {
+      forceSocketRestart('no open connection for over 5 minutes (flip loop)');
     }
     return;
   }
