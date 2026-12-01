@@ -975,16 +975,23 @@ async function connect(): Promise<void> {
   });
 
   const mySock = sock;
-  mySock.ev.on('creds.update', async () => { await saveCreds(); backupSoon(); });
+  // Stale-socket guard (v11.6): a dead socket must never save creds again.
+  // Without this, a socket ended by logout()/watchdog could still fire
+  // creds.update afterwards and write its dead creds.json straight back
+  // into the store after the session was cleared (the v11.5 logout fix
+  // ended the socket first, but an in-flight creds.update could still
+  // land — seen live 2026-12-01: two logouts, still no QR).
+  mySock.ev.on('creds.update', async () => { if (sock !== mySock) return; await saveCreds(); backupSoon(); });
   mySock.ev.on('connection.update', (update: any) => {
     // Ignore events from a socket that has already been replaced (watchdog
     // restart or a reboot): a stale close event must not trigger a second
     // boot on top of the fresh socket.
     if (sock !== mySock) return;
     const { connection, lastDisconnect, qr } = update;
-    if (qr) { currentQr = qr; setState({ status: 'qr' }); }
+    if (qr) { currentQr = qr; autoRepairDone = false; setState({ status: 'qr' }); }
     if (connection === 'open') {
       currentQr = null;
+      autoRepairDone = false;
       console.log('[whatsapp] connection open as', mySock.user ? String(mySock.user.id).split(':')[0] : '?');
       setState({ status: 'connected', me: mySock.user ? String(mySock.user.id).split(':')[0] : null, lastError: null });
       makeBackup('connected').catch(() => { /* ignore */ });
@@ -995,13 +1002,32 @@ async function connect(): Promise<void> {
     if (connection === 'close') {
       currentQr = null;
       const code = lastDisconnect?.error?.output?.statusCode;
-      const loggedOut = code === DisconnectReason.loggedOut;
+      // Baileys 6.7.24: DisconnectReason.loggedOut is 401, but WhatsApp
+      // kills a dead session with 405, which is not in the enum at all.
+      // Treating 405 as a reconnectable drop spun a 15-second 405 loop
+      // for hours (seen live 2026-12-01, ~200 closes) and no QR was ever
+      // emitted, because Baileys only emits a QR when there are no creds
+      // to present — this socket always had the dead ones.
+      const loggedOut = code === DisconnectReason.loggedOut || code === 405;
       console.log('[whatsapp] connection closed, code:', code, loggedOut ? '(logged out)' : '(will reconnect)');
-      setState({
-        status: loggedOut ? 'logged_out' : 'reconnecting',
-        lastError: loggedOut ? 'WhatsApp logged this session out. Scan the QR code again.' : null,
-      });
-      if (!loggedOut) setTimeout(() => { void bootWithRetry(); }, 3000);
+      if (loggedOut) {
+        setState({
+          status: 'logged_out',
+          lastError: 'WhatsApp logged this session out. Scan the QR code again.',
+        });
+        if (!autoRepairDone) {
+          // Clear the dead session once and boot a fresh socket so a QR
+          // is emitted. If the fresh socket is killed again, the clear
+          // is not sticking: stop looping and say so plainly.
+          autoRepairDone = true;
+          setTimeout(() => { void repairLoggedOutSession(); }, 2000);
+        } else {
+          setState({ status: 'error', lastError: 'Session clear nahi ho raha. Panel se logout dabakar dobara QR lein.' });
+        }
+      } else {
+        setState({ status: 'reconnecting', lastError: null });
+        setTimeout(() => { void bootWithRetry(); }, 3000);
+      }
     }
   });
   sock.ev.on('messaging-history.set', ({ chats: hChats, contacts: hContacts, messages: hMessages }: any) => {
@@ -1209,10 +1235,33 @@ export async function logout(): Promise<void> {
   sock = null;
   try { old?.end(new Error('logout')); } catch { /* ignore */ }
   try { old?.ws?.close(); } catch { /* ignore */ }
-  try { await getStateProvider().restoreAuth({}); } catch { /* ignore */ }
+  try {
+    const before = await getStateProvider().snapshotAuth();
+    await getStateProvider().restoreAuth({});
+    const after = await getStateProvider().snapshotAuth();
+    console.log(`[whatsapp] logout: cleared ${Object.keys(before || {}).length} auth rows, ${Object.keys(after || {}).length} remain`);
+  } catch (e: any) { console.error('[whatsapp] logout: session clear failed:', e.message); }
   currentQr = null;
   setState({ status: 'logged_out', me: null });
   setTimeout(() => { void bootWithRetry(); }, 1000);
+}
+
+// Auto-repair after WhatsApp kills the session (v11.6): clear the dead
+// session (verified: zero auth rows must remain) and boot a fresh socket
+// so Baileys emits a QR for re-pairing.
+let autoRepairDone = false;
+async function repairLoggedOutSession(): Promise<void> {
+  try {
+    const before = await getStateProvider().snapshotAuth();
+    await getStateProvider().restoreAuth({});
+    const after = await getStateProvider().snapshotAuth();
+    console.log(`[whatsapp] logged-out repair: cleared ${Object.keys(before || {}).length} auth rows, ${Object.keys(after || {}).length} remain`);
+  } catch (e: any) {
+    console.error('[whatsapp] logged-out repair failed:', e.message);
+  }
+  currentQr = null;
+  setState({ status: 'logged_out', me: null });
+  void bootWithRetry();
 }
 
 // Boot (and reboot) with retries: a brief storage/database outage must not
