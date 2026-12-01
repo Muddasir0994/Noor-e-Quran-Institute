@@ -11,7 +11,7 @@ import {
   makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   BufferJSON,
   downloadMediaMessage,
 } from '@whiskeysockets/baileys';
@@ -955,14 +955,25 @@ async function connect(): Promise<void> {
     fs.mkdirSync(AUTH_DIR, { recursive: true });
     ({ state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR));
   }
-  let version: any = undefined;
+  // WhatsApp Web version (v11.7): fetchLatestBaileysVersion reads a version
+  // file in the Baileys repo that went STALE — it still reports
+  // [2,3000,1043857760] while WhatsApp's live sw.js reports
+  // [2,3000,1056665813]. The server answers every registration/login
+  // attempt on the old version with <failure reason="405">, so no socket
+  // could connect at all, fresh creds or not (proven live 2026-12-01:
+  // a scratch socket with the old version got 405 in ~4s, with the live
+  // version it got a QR immediately — same machine, same code). Read the
+  // live version from web.whatsapp.com/sw.js instead, and fall back to
+  // the last known-good version rather than Baileys' stale bundled one.
+  let version: any = [2, 3000, 1056665813];
   try {
     const latest: any = await Promise.race([
-      fetchLatestBaileysVersion(),
+      fetchLatestWaWebVersion(),
       new Promise((_, reject) => setTimeout(() => reject(new Error('version fetch timeout')), 10000)),
     ]);
-    version = latest.version;
-  } catch { version = undefined; }
+    if (latest && Array.isArray(latest.version)) version = latest.version;
+  } catch { /* keep the fallback version */ }
+  console.log('[whatsapp] WA version:', JSON.stringify(version));
 
   sock = makeWASocket({
     version,
