@@ -47,12 +47,35 @@ export async function kvGet(key: string): Promise<any | null> {
   return Array.isArray(rows) && rows.length ? rows[0].value : null;
 }
 
+// WhatsApp message text can contain lone UTF-16 surrogates (broken emoji
+// sequences). JSON.stringify passes them through raw, and Postgres jsonb
+// rejects the body, so PostgREST answers 400 PGRST102 "Empty or invalid
+// json" and the whole save fails (seen live 2026-12-01: one poisoned shard
+// failed every save attempt all night). Replace lone surrogates with
+// U+FFFD before anything is sent.
+function sanitizeForJson(v: any): any {
+  if (typeof v === 'string') {
+    return v.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+  }
+  if (Array.isArray(v)) return v.map(sanitizeForJson);
+  if (v && typeof v === 'object') {
+    const out: Record<string, any> = {};
+    for (const [k, val] of Object.entries(v)) out[k] = sanitizeForJson(val);
+    return out;
+  }
+  return v;
+}
+
 export async function kvSet(key: string, value: any): Promise<void> {
-  await rest(TABLE, {
-    method: 'POST',
-    headers: { Prefer: 'resolution=merge-duplicates' },
-    body: JSON.stringify([{ key, value, updated_at: new Date().toISOString() }]),
-  });
+  try {
+    await rest(TABLE, {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates' },
+      body: JSON.stringify([{ key, value: sanitizeForJson(value), updated_at: new Date().toISOString() }]),
+    });
+  } catch (e: any) {
+    throw new Error(`${e.message} (key=${key})`);
+  }
 }
 
 export async function kvDelete(key: string): Promise<void> {

@@ -323,6 +323,11 @@ function sweepMediaBackfill(): void {
 let sock: any = null;
 let state: WaStatus = { status: 'starting', me: null, hasQr: false, lastError: null };
 let currentQr: string | null = null;
+// When the current status began; the watchdog uses it to spot a socket that
+// has been stuck in a non-connected state for too long (silent death seen
+// live 2026-12-01: socket went quiet ~04:48 with no close event, no error
+// and no reconnect for 7 hours).
+let statusSince = Date.now();
 
 const listeners = new Set<(type: string, payload: any) => void>();
 export function onEvent(fn: (type: string, payload: any) => void): () => void {
@@ -333,6 +338,7 @@ function emit(type: string, payload: any): void {
   for (const fn of listeners) { try { fn(type, payload); } catch { /* ignore */ } }
 }
 function setState(patch: Partial<WaStatus>): void {
+  if (patch.status && patch.status !== state.status) statusSince = Date.now();
   state = { ...state, ...patch, hasQr: !!currentQr };
   emit('status', getStatus());
 }
@@ -897,18 +903,25 @@ function registerSupabaseProvider(): void {
       const writes: Array<Promise<void>> = [];
       const metaJson = JSON.stringify(meta);
       if (metaJson !== storeMetaCache) {
-        writes.push(kvSet('store:meta', meta).then(() => { storeMetaCache = metaJson; }));
+        writes.push(kvSet('store:meta', meta).then(() => { storeMetaCache = metaJson; })
+          .catch((e: any) => { console.error('[whatsapp] store save failed for store:meta:', e.message); }));
       }
       const seen = new Set<string>();
       for (const [jid, arr] of Object.entries(byJid)) {
         seen.add(jid);
         const j = JSON.stringify(arr);
         if (storeShardCache.get(jid) !== j) {
-          writes.push(kvSet(`store:msg:${jid}`, { messages: arr }).then(() => { storeShardCache.set(jid, j); }));
+          // Per-shard catch: one bad shard must not fail the whole save, and
+          // the log line names the shard so a poisoned one is identifiable.
+          // The cache only advances on success, so a failed shard retries on
+          // the next save.
+          writes.push(kvSet(`store:msg:${jid}`, { messages: arr }).then(() => { storeShardCache.set(jid, j); })
+            .catch((e: any) => { console.error(`[whatsapp] store save failed for store:msg:${jid}:`, e.message); }));
         }
       }
       for (const jid of [...storeShardCache.keys()]) {
-        if (!seen.has(jid)) writes.push(kvDelete(`store:msg:${jid}`).then(() => { storeShardCache.delete(jid); }));
+        if (!seen.has(jid)) writes.push(kvDelete(`store:msg:${jid}`).then(() => { storeShardCache.delete(jid); })
+          .catch((e: any) => { console.error(`[whatsapp] store delete failed for store:msg:${jid}:`, e.message); }));
       }
       await Promise.all(writes);
       if (!legacyStoreDropped) {
@@ -949,13 +962,19 @@ async function connect(): Promise<void> {
     connectTimeoutMs: 60000,
   });
 
-  sock.ev.on('creds.update', async () => { await saveCreds(); backupSoon(); });
-  sock.ev.on('connection.update', (update: any) => {
+  const mySock = sock;
+  mySock.ev.on('creds.update', async () => { await saveCreds(); backupSoon(); });
+  mySock.ev.on('connection.update', (update: any) => {
+    // Ignore events from a socket that has already been replaced (watchdog
+    // restart or a reboot): a stale close event must not trigger a second
+    // boot on top of the fresh socket.
+    if (sock !== mySock) return;
     const { connection, lastDisconnect, qr } = update;
     if (qr) { currentQr = qr; setState({ status: 'qr' }); }
     if (connection === 'open') {
       currentQr = null;
-      setState({ status: 'connected', me: sock.user ? String(sock.user.id).split(':')[0] : null, lastError: null });
+      console.log('[whatsapp] connection open as', mySock.user ? String(mySock.user.id).split(':')[0] : '?');
+      setState({ status: 'connected', me: mySock.user ? String(mySock.user.id).split(':')[0] : null, lastError: null });
       makeBackup('connected').catch(() => { /* ignore */ });
       ensureGroupNames().catch(() => { /* ignore */ });
       sweepMediaBackfill();
@@ -965,6 +984,7 @@ async function connect(): Promise<void> {
       currentQr = null;
       const code = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = code === DisconnectReason.loggedOut;
+      console.log('[whatsapp] connection closed, code:', code, loggedOut ? '(logged out)' : '(will reconnect)');
       setState({
         status: loggedOut ? 'logged_out' : 'reconnecting',
         lastError: loggedOut ? 'WhatsApp logged this session out. Scan the QR code again.' : null,
@@ -1208,6 +1228,44 @@ export async function bootWithRetry(): Promise<void> {
   }
 }
 
+// Watchdog (v11.4): a Baileys socket can die silently — no close event, no
+// error, the process stays alive and the panel reports "connecting" forever
+// (seen live 2026-12-01: silent from ~04:48, still down 7 hours later
+// because nothing noticed). Every minute, check for a socket stuck in a
+// non-connected state for over 4 minutes, or a "connected" state whose
+// websocket is no longer open (3 consecutive checks), and force a fresh
+// boot. QR and logged-out states are left alone: only the user can fix
+// those, by scanning.
+let wsBadChecks = 0;
+function forceSocketRestart(reason: string): void {
+  console.log('[whatsapp] watchdog: forcing socket restart —', reason);
+  const old = sock;
+  sock = null;
+  wsBadChecks = 0;
+  try { old?.end(new Error('watchdog restart')); } catch { /* ignore */ }
+  try { old?.ws?.close(); } catch { /* ignore */ }
+  setState({ status: 'reconnecting' });
+  void bootWithRetry();
+}
+function watchdogTick(): void {
+  const st = state.status;
+  if (st === 'connecting' || st === 'reconnecting') {
+    if (Date.now() - statusSince > 240000) {
+      forceSocketRestart(`stuck in "${st}" for over 4 minutes`);
+    }
+    return;
+  }
+  if (st === 'connected') {
+    const rs = sock?.ws?.readyState;
+    if (sock && rs !== undefined && rs !== 1) {
+      wsBadChecks += 1;
+      if (wsBadChecks >= 3) forceSocketRestart('websocket no longer open while status is connected');
+    } else {
+      wsBadChecks = 0;
+    }
+  }
+}
+
 export function startWhatsApp(): void {
   if (isSupabaseConfigured()) {
     registerSupabaseProvider();
@@ -1216,4 +1274,6 @@ export function startWhatsApp(): void {
     console.log('[whatsapp] Storage: local files (set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY for persistent storage)');
   }
   void bootWithRetry();
+  const wd = setInterval(watchdogTick, 60000);
+  wd.unref();
 }
