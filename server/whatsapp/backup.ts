@@ -96,6 +96,11 @@ function readDiskBackup(name: string): BackupRecord | null {
 }
 
 export async function makeBackup(reason: string = 'manual'): Promise<string | null> {
+  // v11.11 (user order 2026-12-02): backups snapshot the message store, which
+  // is no longer persisted. Disabled for every reason — the live session auth
+  // is already persisted on every creds update, which is what keeps the
+  // panel logged in. Old backups remain listed/downloadable/restorable.
+  return null;
   // v11.9: 'connected'/'creds' backups each read the WHOLE store and write
   // it back as one giant row. During the 2026-12-01 crash loop that ran
   // every ~2 min and helped OOM the 512 MB instance. At most one such

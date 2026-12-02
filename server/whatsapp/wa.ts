@@ -372,6 +372,12 @@ let statuses = new Map<string, StatusItem[]>();
 let statusNames = new Map<string, string>();
 
 async function loadStore(): Promise<void> {
+  // v11.11 (user order 2026-12-02): chat history persistence is OFF. The user
+  // only needs messages to keep sending and the session to stay alive, so the
+  // store starts empty and rebuilds from live events after connect. Only the
+  // WhatsApp session (auth/creds) is persisted, separately, and that is what
+  // keeps the panel logged in across restarts.
+  return;
   try {
     const raw = await getStateProvider().readStore();
     if (!raw) return;
@@ -395,6 +401,9 @@ async function loadStore(): Promise<void> {
 }
 let saveTimer: NodeJS.Timeout | null = null;
 function saveStore(): void {
+  // v11.11: no-op — see loadStore. The whole-store stringify + shard writes
+  // on every message were the main memory churn on the 512 MB instance.
+  return;
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
