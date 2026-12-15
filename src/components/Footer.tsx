@@ -134,6 +134,11 @@ export const Footer: React.FC<FooterProps> = ({
                 </Link>
               </li>
               <li>
+                <a href="https://punlines.com/" target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
+                  Punlines
+                </a>
+              </li>
+              <li>
                 <Link to="/hyperbeam-demo" className="hover:text-white transition-colors">
                   Shared Browser Demo
                 </Link>
