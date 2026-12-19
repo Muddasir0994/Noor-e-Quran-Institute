@@ -1,0 +1,10 @@
+/* TEAM */
+Founder: M Muddasir Hameed
+Site: Noor E Quran Institute
+Contact: info@noorequraninstitute.me
+Location: Pakistan, teaching students worldwide online
+
+/* SITE */
+Last update: 2026/12/19
+Language: English, Urdu, Arabic
+Standards: HTML5, CSS3
