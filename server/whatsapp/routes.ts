@@ -181,6 +181,13 @@ whatsappRouter.post('/api/group-create', async (req: Request, res: Response) => 
     res.json({ ok: true, ...result });
   } catch (e: any) { res.status(500).json({ error: e.message || 'group create failed' }); }
 });
+// Resolve a group invite code to its jid (login-protected by guard above).
+whatsappRouter.get('/api/group-invite', async (req: Request, res: Response) => {
+  const code = String(req.query.code || '');
+  if (!code) return res.status(400).json({ error: 'code required' });
+  try { res.json(await wa.getGroupByInvite(code)); }
+  catch (e: any) { res.status(500).json({ error: e.message || 'group lookup failed' }); }
+});
 whatsappRouter.post('/api/send', async (req: Request, res: Response) => {
   try {
     const { jid, text, quotedId, quotedText, quotedSender, quotedFromMe } = req.body || {};

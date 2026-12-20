@@ -1179,6 +1179,15 @@ export async function createGroup(name: string, description?: string, firstMessa
   return { jid, inviteCode, inviteLink: inviteCode ? `https://chat.whatsapp.com/${inviteCode}` : null };
 }
 
+// Resolve a group invite code (chat.whatsapp.com/<code>) to group metadata,
+// so daily posts can target a group whose jid was not stored.
+export async function getGroupByInvite(code: string): Promise<any> {
+  if (!sock || state.status !== 'connected') throw new Error('WhatsApp is not connected');
+  const meta: any = await sock.groupGetInviteInfo(String(code).trim());
+  if (!meta?.id) throw new Error('group not found');
+  return { id: String(meta.id), subject: meta.subject || null, size: meta.size || null };
+}
+
 export interface SendMediaInput {
   kind: 'image' | 'video' | 'document' | 'audio' | 'voice';
   data: Buffer;
