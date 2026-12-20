@@ -167,6 +167,20 @@ whatsappRouter.post('/api/newsletter-rename', async (req: Request, res: Response
   try { await wa.renameNewsletter(jid, name); res.json({ ok: true }); }
   catch (e: any) { res.status(500).json({ error: e.message || 'newsletter rename failed' }); }
 });
+// Create a WhatsApp group (login-protected by guard above). No participants
+// are added; returns jid + invite link, optional description/first message.
+whatsappRouter.post('/api/group-create', async (req: Request, res: Response) => {
+  try {
+    const { name, description, firstMessage } = req.body || {};
+    if (!name) return res.status(400).json({ error: 'name is required' });
+    const result = await wa.createGroup(
+      String(name).slice(0, 100),
+      description ? String(description).slice(0, 512) : undefined,
+      firstMessage ? String(firstMessage).slice(0, 4000) : undefined,
+    );
+    res.json({ ok: true, ...result });
+  } catch (e: any) { res.status(500).json({ error: e.message || 'group create failed' }); }
+});
 whatsappRouter.post('/api/send', async (req: Request, res: Response) => {
   try {
     const { jid, text, quotedId, quotedText, quotedSender, quotedFromMe } = req.body || {};

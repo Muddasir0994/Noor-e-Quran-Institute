@@ -1161,6 +1161,24 @@ export async function sendText(jid: string, text: string, quote?: QuoteRef): Pro
   }
 }
 
+export interface CreateGroupResult { jid: string; inviteCode: string | null; inviteLink: string | null }
+
+// Create a WhatsApp group with no added participants, optionally set its
+// description, fetch the invite link, and send a first message.
+export async function createGroup(name: string, description?: string, firstMessage?: string): Promise<CreateGroupResult> {
+  if (!sock || state.status !== 'connected') throw new Error('WhatsApp is not connected');
+  const meta: any = await sock.groupCreate(String(name).slice(0, 100), []);
+  const jid = String(meta?.id || '');
+  if (!jid) throw new Error('Group create returned no jid');
+  if (description) {
+    try { await sock.groupUpdateDescription(jid, String(description).slice(0, 512)); } catch { /* description is best effort */ }
+  }
+  let inviteCode: string | null = null;
+  try { inviteCode = (await sock.groupInviteCode(jid)) || null; } catch { inviteCode = null; }
+  if (firstMessage) await sendText(jid, String(firstMessage).slice(0, 4000));
+  return { jid, inviteCode, inviteLink: inviteCode ? `https://chat.whatsapp.com/${inviteCode}` : null };
+}
+
 export interface SendMediaInput {
   kind: 'image' | 'video' | 'document' | 'audio' | 'voice';
   data: Buffer;
