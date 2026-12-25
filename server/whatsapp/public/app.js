@@ -58,7 +58,7 @@ function renderStatus(s) {
   };
   el.textContent = map[s.status] || s.status;
   $('btn-wa-logout').hidden = s.status !== 'connected';
-  if (s.status === 'qr') refreshQr(); else $('qrbox').hidden = true;
+  if (s.status === 'qr' || s.status === 'logged_out') { $('qrbox').hidden = false; if (s.status === 'qr') refreshQr(); } else $('qrbox').hidden = true;
   if (s.status === 'connected') loadMe();
 }
 
@@ -918,3 +918,14 @@ syncBottomNav();
     });
   }
 }
+
+$('btn-pairing').addEventListener('click', async () => {
+  const phone = $('pairphone').value.trim();
+  const out = $('paircode');
+  out.hidden = false; out.textContent = 'Code ban raha hai...';
+  try {
+    const r = await api('pairing-code', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone }) });
+    const j = await r.json();
+    out.textContent = j.ok ? ('Aap ka code: ' + j.code) : (j.error || 'Code nahi ban saka');
+  } catch (e) { out.textContent = 'Code nahi ban saka, dobara koshish karein'; }
+});

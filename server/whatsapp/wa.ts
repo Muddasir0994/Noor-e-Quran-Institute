@@ -362,6 +362,16 @@ function setState(patch: Partial<WaStatus>): void {
 export function getStatus(): WaStatus { return { ...state, hasQr: !!currentQr }; }
 export function getQr(): string | null { return currentQr; }
 
+// Pairing code login (user order 2026-12-25): QR ki jagah code se login.
+export async function requestPairingCode(phone: string): Promise<string> {
+  const digits = String(phone || '').replace(/[^0-9]/g, '');
+  if (digits.length < 10 || digits.length > 15) throw new Error('Number mulk ke code ke sath likhein, masalan 923001234567');
+  if (!sock) throw new Error('Panel abhi tayar nahi, thodi dair baad koshish karein');
+  if (state.status === 'connected') throw new Error('WhatsApp pehle se connected hai');
+  const code = await sock.requestPairingCode(digits);
+  return String(code);
+}
+
 // ---------- persistent chat/message store ----------
 let chats = new Map<string, ChatItem>();
 let messages = new Map<string, MsgItem[]>();

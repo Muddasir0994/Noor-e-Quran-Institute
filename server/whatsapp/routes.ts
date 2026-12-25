@@ -263,6 +263,12 @@ whatsappRouter.post('/api/status', async (req: Request, res: Response) => {
     res.json({ ok: true });
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
+whatsappRouter.post('/api/pairing-code', async (req: Request, res: Response) => {
+  try {
+    const code = await wa.requestPairingCode(String((req.body || {}).phone || ''));
+    res.json({ ok: true, code });
+  } catch (e: any) { res.status(400).json({ error: e.message }); }
+});
 whatsappRouter.post('/api/wa-logout', async (req: Request, res: Response) => { await wa.logout(); res.json({ ok: true }); });
 
 // ---- backups ----
