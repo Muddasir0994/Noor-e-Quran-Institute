@@ -929,3 +929,18 @@ $('btn-pairing').addEventListener('click', async () => {
     out.textContent = j.ok ? ('Aap ka code: ' + j.code) : (j.error || 'Code nahi ban saka');
   } catch (e) { out.textContent = 'Code nahi ban saka, dobara koshish karein'; }
 });
+
+
+// Connection health line (2026-12-26): session, aakhri connection, reconnect.
+async function refreshConnHealth() {
+  try {
+    const r = await fetch('health'); const h = await r.json();
+    const el = document.getElementById('conn-health'); if (!el) return;
+    const when = h.lastConnectedAt ? new Date(h.lastConnectedAt).toLocaleString() : 'abhi nahi';
+    el.textContent = 'Session: ' + (h.sessionPersisted ? 'database mein mehfooz' : 'sirf server par') +
+      ' | Aakhri connection: ' + when +
+      (h.reconnectAttempts ? ' | Dobara koshish: ' + h.reconnectAttempts : '') +
+      (h.alert ? ' | ' + h.alert : '');
+  } catch { /* ignore */ }
+}
+refreshConnHealth(); setInterval(refreshConnHealth, 15000);

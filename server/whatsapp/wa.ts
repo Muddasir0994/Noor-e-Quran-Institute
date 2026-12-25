@@ -23,7 +23,12 @@ const MAX_PER_CHAT = 120; // v11.9: was 300 — 300 chats x 300 msgs held in
 // free instance (~67 s after each connect, 2026-12-01). 120 is plenty for
 // a panel view (WhatsApp Web pages ~50 at a time).
 
-export interface WaStatus { status: string; me: string | null; hasQr: boolean; lastError: string | null }
+export interface WaStatus {
+  status: string; me: string | null; hasQr: boolean; lastError: string | null;
+  statusSince: number; lastConnectedAt: number | null; lastDisconnectCode: number | null;
+  reconnectAttempts: number; nextReconnectAt: number | null; sessionPersisted: boolean;
+  bootAt: number; alert: string | null;
+}
 export interface ChatItem { id: string; name?: string; unreadCount?: number; lastTime?: number; lastText?: string }
 export interface MsgItem {
   id: string; fromMe: boolean; text: string; ts: number; sender: string; status?: number;
@@ -326,7 +331,7 @@ function sweepMediaBackfill(): void {
 }
 
 let sock: any = null;
-let state: WaStatus = { status: 'starting', me: null, hasQr: false, lastError: null };
+let state: WaStatus = { status: 'starting', me: null, hasQr: false, lastError: null } as WaStatus;
 let currentQr: string | null = null;
 // When the current status began; the watchdog uses it to spot a socket that
 // has been stuck in a non-connected state for too long (silent death seen
@@ -338,6 +343,12 @@ let statusSince = Date.now();
 // flipping between connecting and reconnecting resets statusSince on every
 // flip, so the watchdog also needs this steadier clock (v11.5).
 let notOpenSince: number | null = null;
+// Connection v2 (2026-12-26): health tafseel, backoff reconnect, logout alert.
+const bootAt = Date.now();
+let lastConnectedAt: number | null = null;
+let lastDisconnectCode: number | null = null;
+let reconnectAttempts = 0;
+let nextReconnectAt: number | null = null;
 
 const listeners = new Set<(type: string, payload: any) => void>();
 export function onEvent(fn: (type: string, payload: any) => void): () => void {
@@ -347,7 +358,7 @@ export function onEvent(fn: (type: string, payload: any) => void): () => void {
 function emit(type: string, payload: any): void {
   for (const fn of listeners) { try { fn(type, payload); } catch { /* ignore */ } }
 }
-function setState(patch: Partial<WaStatus>): void {
+function setState(patch: Partial<WaStatus>): void { // patch sirf bunyadi fields
   if (patch.status && patch.status !== state.status) statusSince = Date.now();
   if (patch.status) {
     if (patch.status === 'connected' || patch.status === 'qr' || patch.status === 'logged_out') {
@@ -359,7 +370,16 @@ function setState(patch: Partial<WaStatus>): void {
   state = { ...state, ...patch, hasQr: !!currentQr };
   emit('status', getStatus());
 }
-export function getStatus(): WaStatus { return { ...state, hasQr: !!currentQr }; }
+export function getStatus(): WaStatus {
+  return {
+    ...state, hasQr: !!currentQr, statusSince, lastConnectedAt, lastDisconnectCode,
+    reconnectAttempts, nextReconnectAt, bootAt,
+    sessionPersisted: isSupabaseConfigured(),
+    alert: state.status === 'logged_out'
+      ? 'WhatsApp logout ho gaya hai. QR scan karein ya pairing code lein, login aap ka step hai.'
+      : state.status === 'error' ? state.lastError : null,
+  };
+}
 export function getQr(): string | null { return currentQr; }
 
 // Pairing code login (user order 2026-12-25): QR ki jagah code se login.
@@ -1058,6 +1078,7 @@ async function connect(): Promise<void> {
       currentQr = null;
       autoRepairDone = false;
       console.log('[whatsapp] connection open as', mySock.user ? String(mySock.user.id).split(':')[0] : '?');
+      lastConnectedAt = Date.now(); reconnectAttempts = 0; nextReconnectAt = null; lastDisconnectCode = null;
       setState({ status: 'connected', me: mySock.user ? String(mySock.user.id).split(':')[0] : null, lastError: null });
       makeBackup('connected').catch(() => { /* ignore */ });
       ensureGroupNames().catch(() => { /* ignore */ });
@@ -1078,6 +1099,7 @@ async function connect(): Promise<void> {
       // emitted, because Baileys only emits a QR when there are no creds
       // to present — this socket always had the dead ones.
       const loggedOut = code === DisconnectReason.loggedOut || code === 405;
+      lastDisconnectCode = typeof code === 'number' ? code : null;
       console.log('[whatsapp] connection closed, code:', code, loggedOut ? '(logged out)' : '(will reconnect)');
       if (loggedOut) {
         setState({
@@ -1094,8 +1116,12 @@ async function connect(): Promise<void> {
           setState({ status: 'error', lastError: 'Session clear nahi ho raha. Panel se logout dabakar dobara QR lein.' });
         }
       } else {
+        reconnectAttempts += 1;
+        const delay = Math.min(60000, 3000 * Math.pow(2, Math.min(reconnectAttempts - 1, 4)));
+        nextReconnectAt = Date.now() + delay;
+        console.log('[whatsapp] reconnect attempt', reconnectAttempts, 'in', delay, 'ms');
         setState({ status: 'reconnecting', lastError: null });
-        setTimeout(() => { void bootWithRetry(); }, 3000);
+        setTimeout(() => { nextReconnectAt = null; void bootWithRetry(); }, delay);
       }
     }
   });

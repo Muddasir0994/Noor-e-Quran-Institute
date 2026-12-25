@@ -86,6 +86,13 @@ function guard(req: Request, res: Response, next: NextFunction): void {
   }
   next();
 }
+// Public health check: sirf halat, number ya koi private maloomat nahi.
+whatsappRouter.get('/health', (req: Request, res: Response) => {
+  const st = wa.getStatus();
+  res.json({ ok: st.status === 'connected', status: st.status, hasQr: st.hasQr,
+    lastConnectedAt: st.lastConnectedAt, reconnectAttempts: st.reconnectAttempts,
+    sessionPersisted: st.sessionPersisted, alert: st.alert, checkedAt: Date.now() });
+});
 whatsappRouter.use(guard);
 // Panel HTML/CSS/JS must revalidate on every load: browsers and the app's
 // WebView otherwise keep serving a stale design after a panel update.
